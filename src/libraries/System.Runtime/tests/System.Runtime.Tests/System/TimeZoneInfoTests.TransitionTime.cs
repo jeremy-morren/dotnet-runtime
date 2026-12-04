@@ -604,6 +604,112 @@ namespace System.Tests
             }
         }
 
+        [Fact]
+        public static void ShiftedTransition_StartFromPreviousRuleYear_UsesEffectiveDate()
+        {
+            // TZ rule "STD0DST,J365/48,J152/0": the previous year's December 31 + 48h starts daylight time on January 2.
+            TimeZoneInfo zone = CreateShiftedZone("CrossYearStart", TimeSpan.Zero,
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.FromHours(48), 12, 31),
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.Zero, 6, 1));
+            DateTime startUtc = new DateTime(2040, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+
+            Assert.Equal(TimeSpan.Zero, zone.GetUtcOffset(startUtc.AddTicks(-1)));
+            Assert.Equal(TimeSpan.FromHours(1), zone.GetUtcOffset(startUtc));
+        }
+
+        [Fact]
+        public static void ShiftedTransition_EndBeyondMaxValue_DoesNotEndDaylightTimeEarly()
+        {
+            // Daylight time from June 1 9999 ends on January 2 10000, after DateTime.MaxValue, so it lasts to the end of the range.
+            TimeZoneInfo zone = CreateShiftedZone("EndBeyondMaxValue", TimeSpan.FromHours(2),
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.Zero, 6, 1),
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.FromHours(48), 12, 31));
+            DateTime utc = new DateTime(9999, 12, 31, 22, 0, 0, DateTimeKind.Utc);
+
+            Assert.Equal(TimeSpan.FromHours(3), zone.GetUtcOffset(utc));
+        }
+
+        // RFC 9636 section 3.3.1: daylight time all year starts January 1 at 00:00 and ends December 31 at 24:00 plus the daylight delta.
+        [ConditionalTheory(typeof(TimeZoneInfoTests), nameof(CanRunPosixTransitionOffsetTest))]
+        [PlatformSpecific(TestPlatforms.AnyUnix)]
+        [InlineData("EST5EDT,0/0,J365/25", -4 * 60)]
+        [InlineData("XXX3EDT4,0/0,J365/23", -4 * 60)]
+        public static void PosixRule_YearRoundDaylightTime_HasNoStandardTime(string posixRule, int expectedOffsetMinutes)
+        {
+            string zoneFilePath = Path.GetTempPath() + Path.GetRandomFileName();
+            using (FileStream fs = new FileStream(zoneFilePath, FileMode.Create))
+            {
+                fs.Write(s_timeZoneFileContents.AsSpan());
+                fs.WriteByte(0x0A);
+                foreach (char c in posixRule)
+                {
+                    fs.WriteByte((byte)c);
+                }
+                fs.WriteByte(0x0A);
+            }
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo() { UseShellExecute = false };
+                psi.Environment.Add("TZ", zoneFilePath);
+
+                RemoteExecutor.Invoke((expectedOffsetMinutesArg) =>
+                {
+                    TimeSpan expected = TimeSpan.FromMinutes(int.Parse(expectedOffsetMinutesArg));
+                    TimeZoneInfo local = TimeZoneInfo.Local;
+
+                    // Hourly across the 2040/2041 boundary, plus mid-year.
+                    for (DateTime utc = new DateTime(2040, 12, 31, 0, 0, 0, DateTimeKind.Utc); utc < new DateTime(2041, 1, 2, 0, 0, 0, DateTimeKind.Utc); utc = utc.AddHours(1))
+                    {
+                        Assert.True(expected == local.GetUtcOffset(utc), $"{utc:o}: expected {expected}, got {local.GetUtcOffset(utc)}");
+                    }
+                    Assert.Equal(expected, local.GetUtcOffset(new DateTime(2041, 7, 1, 0, 0, 0, DateTimeKind.Utc)));
+                }, expectedOffsetMinutes.ToString(CultureInfo.InvariantCulture), new RemoteInvokeOptions { StartInfo = psi }).Dispose();
+            }
+            finally
+            {
+                try { File.Delete(zoneFilePath); } catch { } // don't fail the test if we couldn't delete the file.
+            }
+        }
+
+        [ConditionalFact(typeof(TimeZoneInfoTests), nameof(CanRunPosixTransitionOffsetTest))]
+        [PlatformSpecific(TestPlatforms.AnyUnix)]
+        public static void PosixRule_ZeroBasedDayOfYearAfterFebruary_IsApplied()
+        {
+            // "n" dates count from 0 and include February 29: day 100 is April 11 in 2041 and April 10 in leap year 2040.
+            string zoneFilePath = Path.GetTempPath() + Path.GetRandomFileName();
+            using (FileStream fs = new FileStream(zoneFilePath, FileMode.Create))
+            {
+                fs.Write(s_timeZoneFileContents.AsSpan());
+                fs.WriteByte(0x0A);
+                foreach (char c in "<+00>0<+01>,100/2,300/2")
+                {
+                    fs.WriteByte((byte)c);
+                }
+                fs.WriteByte(0x0A);
+            }
+
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo() { UseShellExecute = false };
+                psi.Environment.Add("TZ", zoneFilePath);
+
+                RemoteExecutor.Invoke(() =>
+                {
+                    TimeZoneInfo local = TimeZoneInfo.Local;
+                    Assert.Equal(TimeSpan.Zero, local.GetUtcOffset(new DateTime(2041, 4, 11, 1, 59, 59, DateTimeKind.Utc)));
+                    Assert.Equal(TimeSpan.FromHours(1), local.GetUtcOffset(new DateTime(2041, 4, 11, 2, 0, 0, DateTimeKind.Utc)));
+                    Assert.Equal(TimeSpan.FromHours(1), local.GetUtcOffset(new DateTime(2041, 7, 1, 0, 0, 0, DateTimeKind.Utc)));
+                    Assert.Equal(TimeSpan.Zero, local.GetUtcOffset(new DateTime(2040, 4, 10, 1, 59, 59, DateTimeKind.Utc)));
+                    Assert.Equal(TimeSpan.FromHours(1), local.GetUtcOffset(new DateTime(2040, 4, 10, 2, 0, 0, DateTimeKind.Utc)));
+                }, new RemoteInvokeOptions { StartInfo = psi }).Dispose();
+            }
+            finally
+            {
+                try { File.Delete(zoneFilePath); } catch { } // don't fail the test if we couldn't delete the file.
+            }
+        }
+
         [ConditionalFact(typeof(TimeZoneInfoTests), nameof(CanRunPosixTransitionOffsetTest))]
         [PlatformSpecific(TestPlatforms.AnyUnix)]
         public static void PosixRule_ShiftedTransition_GetUtcOffset()
@@ -791,6 +897,21 @@ namespace System.Tests
             Assert.Equal(TimeSpan.FromHours(26), rule.DaylightTransitionStart.Offset);
             Assert.Equal(TimeSpan.FromHours(-1), rule.DaylightTransitionEnd.Offset);
             Assert.Equal(zone.GetAdjustmentRules()[0], rule);
+        }
+
+        [Fact]
+        public static void ToSerializedString_ShiftedTransitionsWithSameLegacyTime_RoundTrips()
+        {
+            // 02:00 and 26:00 on March 15 differ, but both project to March 15 at 02:00 in the legacy section.
+            TimeZoneInfo zone = CreateShiftedZone("SameLegacyTime", TimeSpan.Zero,
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.FromHours(2), 3, 15),
+                TimeZoneInfo.TransitionTime.CreateFixedDateRule(TimeSpan.FromHours(26), 3, 15));
+
+            TimeZoneInfo restored = TimeZoneInfo.FromSerializedString(zone.ToSerializedString());
+            TimeZoneInfo.AdjustmentRule rule = Assert.Single(restored.GetAdjustmentRules());
+
+            Assert.Equal(TimeSpan.FromHours(2), rule.DaylightTransitionStart.Offset);
+            Assert.Equal(TimeSpan.FromHours(26), rule.DaylightTransitionEnd.Offset);
         }
 
         // DataContractSerializer payloads written by an unmodified .NET 10 runtime (10.0.15), i.e. the format before Offset existed.

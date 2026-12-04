@@ -598,10 +598,10 @@ namespace System
         /// <param name="year">The year for which to calculate the transition time.</param>
         /// <param name="rule">The adjustment rule containing the transition information.</param>
         /// <returns>A DateTime representing the start transition time.</returns>
-        private static DateTime StartTransitionTimeToDateTime(int year, AdjustmentRule rule)
+        private DateTime StartTransitionTimeToDateTime(int year, AdjustmentRule rule)
             => rule.IsStartDateMarkerForBeginningOfYear() ? // Windows special case when the year transition starts at the beginning of the year
                 new DateTime(year, 1, 1, 0, 0, 0, DateTimeKind.Unspecified) :
-                TransitionTimeToDateTime(year, rule.DaylightTransitionStart);
+                TransitionTimeInYearToDateTime(year, rule, isStart: true);
 
         /// <summary>
         /// Converts the end transition time of the adjustment rule to a DateTime for the specified year.
@@ -609,10 +609,92 @@ namespace System
         /// <param name="year">The year for which to calculate the transition time.</param>
         /// <param name="rule">The adjustment rule containing the transition information.</param>
         /// <returns>A DateTime representing the end transition time.</returns>
-        private static DateTime EndTransitionTimeToDateTime(int year, AdjustmentRule rule)
+        private DateTime EndTransitionTimeToDateTime(int year, AdjustmentRule rule)
             => rule.IsEndDateMarkerForEndOfYear() ? // Windows special case when the year transition ends at the end of the year
                 year >= MaxYear ? DateTime.MaxValue : new DateTime(year + 1, 1, 1, 0, 0, 0, DateTimeKind.Unspecified) :
-                TransitionTimeToDateTime(year, rule.DaylightTransitionEnd);
+                TransitionTimeInYearToDateTime(year, rule, isStart: false);
+
+        /// <summary>
+        /// Gets the local date and time of the rule's start or end transition that falls in calendar year <paramref name="year"/>.
+        /// </summary>
+        /// <param name="year">The calendar year.</param>
+        /// <param name="rule">The adjustment rule containing the transition information.</param>
+        /// <param name="isStart"><see langword="true"/> for the daylight start transition; <see langword="false"/> for the end transition.</param>
+        /// <returns>A DateTime representing the transition.</returns>
+        /// <remarks>
+        /// <para>
+        /// A transition offset that is negative or longer than a day (TZ rules such as "J365/48") can move a rule year's
+        /// transition into the previous or next calendar year. The transition cache describes each calendar year by one
+        /// start and one end, so the adjacent rule year's transition is used when it is the one that falls in <paramref name="year"/>.
+        /// </para>
+        /// <para>
+        /// A spilled transition is not used when the daylight periods on either side of it abut or overlap, as in the
+        /// year-round daylight time rule "EST5EDT,0/0,J365/25": no standard time occurs between them.
+        /// </para>
+        /// <para>
+        /// When no transition falls in the year, the rule year's own transition is returned, clamped to the DateTime range.
+        /// </para>
+        /// </remarks>
+        private DateTime TransitionTimeInYearToDateTime(int year, AdjustmentRule rule, bool isStart)
+        {
+            TransitionTime transition = isStart ? rule.DaylightTransitionStart : rule.DaylightTransitionEnd;
+            long ticks = TransitionTimeToTicks(year, transition);
+            if (IsInYear(ticks, year))
+            {
+                return new DateTime(ticks);
+            }
+
+            // A transition that spilled into the next year may be preceded by the previous rule year's, and vice versa.
+            bool spilledForward = ticks > new DateTime(year, 1, 1).Ticks;
+            int adjacentYear = spilledForward ? year - 1 : year + 1;
+            if (adjacentYear >= Math.Max(1, rule.DateStart.Year) && adjacentYear <= Math.Min(MaxYear, rule.DateEnd.Year))
+            {
+                long adjacentTicks = TransitionTimeToTicks(adjacentYear, transition);
+                if (IsInYear(adjacentTicks, year) && !IsSpilledTransitionAbsorbed(year, rule, isStart, spilledForward, adjacentTicks))
+                {
+                    return new DateTime(adjacentTicks);
+                }
+            }
+
+            return SafeCreateDateTimeFromTicks(ticks);
+        }
+
+        /// <summary>
+        /// Determines whether a transition that spilled into <paramref name="year"/> from an adjacent rule year falls inside
+        /// daylight time that the year's own transitions keep in effect, so no standard time separates the two periods.
+        /// </summary>
+        private bool IsSpilledTransitionAbsorbed(int year, AdjustmentRule rule, bool isStart, bool spilledForward, long spilledTicks)
+        {
+            long standardOffsetTicks = GetTransitionUtcOffsetTicks(rule);
+            long daylightOffsetTicks = GetTransitionUtcOffsetTicks(rule, includeDaylightDelta: true);
+
+            if (!isStart && spilledForward)
+            {
+                // The previous rule year's end is absorbed when this year's start is at or before it.
+                long startTicks = rule.IsStartDateMarkerForBeginningOfYear() ?
+                    new DateTime(year, 1, 1).Ticks :
+                    TransitionTimeToTicks(year, rule.DaylightTransitionStart);
+
+                return IsInYear(startTicks)
+                       && (startTicks - standardOffsetTicks) <= (spilledTicks - daylightOffsetTicks);
+            }
+
+            if (isStart && !spilledForward)
+            {
+                // The next rule year's start is absorbed when this year's end is at or after it.
+                long endTicks = TransitionTimeToTicks(year, rule.DaylightTransitionEnd);
+
+                return !rule.IsEndDateMarkerForEndOfYear()
+                       && IsInYear(endTicks)
+                       && (endTicks - daylightOffsetTicks) >= (spilledTicks - standardOffsetTicks);
+            }
+
+            return false;
+
+            bool IsInYear(long ticks) =>
+                ticks >= new DateTime(year, 1, 1).Ticks &&
+                (year >= MaxYear ? ticks <= DateTime.MaxValue.Ticks : ticks < new DateTime(year + 1, 1, 1).Ticks);
+        }
 
         /// <summary>
         /// Helper function that converts a year and TransitionTime into a DateTime.
@@ -623,9 +705,17 @@ namespace System
         /// or "M3.5.0/-1"), in which case the transition falls on an earlier or later day, possibly in another
         /// month or year.
         /// </remarks>
-        internal static DateTime TransitionTimeToDateTime(int year, TransitionTime transitionTime)
+        internal static DateTime TransitionTimeToDateTime(int year, TransitionTime transitionTime) =>
+            // A shifted transition in year 1 or 9999 can fall outside the representable range.
+            SafeCreateDateTimeFromTicks(TransitionTimeToTicks(year, transitionTime));
+
+        /// <summary>
+        /// Gets the local ticks of a transition in the given rule year. The result may fall in an adjacent year,
+        /// or outside the DateTime range, when the transition offset is negative or longer than a day.
+        /// </summary>
+        private static long TransitionTimeToTicks(int year, TransitionTime transitionTime)
         {
-            DateTime date;
+            DateTime value;
 
             if (transitionTime.IsFixedDateRule)
             {
@@ -642,16 +732,16 @@ namespace System
                     }
                 }
 
-                date = new DateTime(year, transitionTime.Month, day);
+                value = new DateTime(year, transitionTime.Month, day);
             }
             else if (transitionTime.Week <= 4)
             {
                 //
                 // Get the (transitionTime.Week)th Sunday.
                 //
-                date = new DateTime(year, transitionTime.Month, 1);
+                value = new DateTime(year, transitionTime.Month, 1);
 
-                int dayOfWeek = (int)date.DayOfWeek;
+                int dayOfWeek = (int)value.DayOfWeek;
                 int delta = (int)transitionTime.DayOfWeek - dayOfWeek;
                 if (delta < 0)
                 {
@@ -659,7 +749,7 @@ namespace System
                 }
                 delta += 7 * (transitionTime.Week - 1);
 
-                date = date.AddDays(delta);
+                value = value.AddDays(delta);
             }
             else
             {
@@ -667,33 +757,20 @@ namespace System
                 // If TransitionWeek is greater than 4, we will get the last week.
                 //
                 int daysInMonth = DateTime.DaysInMonth(year, transitionTime.Month);
-                date = new DateTime(year, transitionTime.Month, daysInMonth);
+                value = new DateTime(year, transitionTime.Month, daysInMonth);
 
                 // This is the day of week for the last day of the month.
-                int dayOfWeek = (int)date.DayOfWeek;
+                int dayOfWeek = (int)value.DayOfWeek;
                 int delta = dayOfWeek - (int)transitionTime.DayOfWeek;
                 if (delta < 0)
                 {
                     delta += 7;
                 }
 
-                date = date.AddDays(-delta);
+                value = value.AddDays(-delta);
             }
 
-            long ticks = date.Ticks + transitionTime.Offset.Ticks;
-
-            // A shifted transition in year 1 or 9999 can fall outside the representable range.
-            if (ticks < DateTime.MinValue.Ticks)
-            {
-                return DateTime.MinValue;
-            }
-
-            if (ticks > DateTime.MaxValue.Ticks)
-            {
-                return DateTime.MaxValue;
-            }
-
-            return new DateTime(ticks);
+            return value.Ticks + transitionTime.Offset.Ticks;
         }
 
         /// <summary>
@@ -1291,6 +1368,15 @@ namespace System
                     DateTime endOfCurrentYear = year < MaxYear ? new DateTime(year + 1, 1, 1).AddTicks(-1) : DateTime.MaxValue;
                     long endOfCurrentYearUtcTicks = endOfCurrentYear.Ticks - GetTransitionUtcOffsetTicks(rule, includeDaylightDelta: true);
                     DateTime endOfCurrentYearUtc = SafeCreateDateTimeFromTicks(endOfCurrentYearUtcTicks, DateTimeKind.Utc);
+
+                    // In the last representable year, a shifted end transition can fall after DateTime.MaxValue. The daylight
+                    // time that starts this year then lasts to the end of the range instead of ending with the local year.
+                    if (year >= MaxYear &&
+                        !rule.IsEndDateMarkerForEndOfYear() &&
+                        TransitionTimeToTicks(year, rule.DaylightTransitionEnd) > DateTime.MaxValue.Ticks)
+                    {
+                        endOfCurrentYearUtc = new DateTime(DateTime.MaxValue.Ticks, DateTimeKind.Utc);
+                    }
 
                     AddTransition(ref allTransitions, ref transitionCount,
                         new TimeTransition(startOfCurrentYearUtc, utcEnd, GetRuleFullUtcOffset(rule), rule.HasDaylightSaving));

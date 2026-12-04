@@ -189,14 +189,17 @@ namespace System
             /// Produces the transitions to write for the legacy portion of a rule. Empty transitions
             /// (Month == 0), used by rules that carry no daylight transition, cannot be represented by
             /// the legacy format because it reconstructs transitions through the TransitionTime factory
-            /// methods (which reject a zero month). They are replaced by placeholders. The placeholders
-            /// are also forced to differ from each other so the rule passes validation on readers that
-            /// do not honor the full-fidelity trailer. The exact values are preserved in that trailer.
+            /// methods (which reject a zero month). They are replaced by placeholders. Transitions shifted
+            /// by a day or more are written as their time of day, so two distinct transitions can project to
+            /// the same legacy value. The written transitions are forced to differ from each other so the rule
+            /// passes validation on every reader. The exact values are preserved in the full-fidelity trailer.
             /// </summary>
             private static void GetLegacyTransitionTimes(AdjustmentRule rule, out TransitionTime start, out TransitionTime end)
             {
-                start = rule.DaylightTransitionStart.Month != 0 ? rule.DaylightTransitionStart : s_legacyTransitionPlaceholderStart;
-                end = rule.DaylightTransitionEnd.Month != 0 ? rule.DaylightTransitionEnd : s_legacyTransitionPlaceholderEnd;
+                start = rule.DaylightTransitionStart.Month != 0
+                    ? ToLegacyTransitionTime(rule.DaylightTransitionStart) : s_legacyTransitionPlaceholderStart;
+                end = rule.DaylightTransitionEnd.Month != 0
+                    ? ToLegacyTransitionTime(rule.DaylightTransitionEnd) : s_legacyTransitionPlaceholderEnd;
 
                 if (start.Equals(end))
                 {
@@ -205,6 +208,12 @@ namespace System
                     end = TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1), start.Month == 12 ? 6 : 12, 1);
                 }
             }
+
+            // The value a legacy reader reconstructs: the time of day, without any day shift.
+            private static TransitionTime ToLegacyTransitionTime(TransitionTime transition) =>
+                !transition.HasDayShift ? transition :
+                transition.IsFixedDateRule ? TransitionTime.CreateFixedDateRule(transition.TimeOfDay, transition.Month, transition.Day) :
+                TransitionTime.CreateFloatingDateRule(transition.TimeOfDay, transition.Month, transition.Week, transition.DayOfWeek);
 
             private static readonly TransitionTime s_legacyTransitionPlaceholderStart = TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1), 1, 1);
             private static readonly TransitionTime s_legacyTransitionPlaceholderEnd = TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1), 12, 31);
