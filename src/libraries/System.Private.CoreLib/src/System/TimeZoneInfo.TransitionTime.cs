@@ -13,32 +13,34 @@ namespace System
         {
             // All state is packed into a single ulong:
             //
-            //   bits  0..31  offset from midnight of the transition day, in milliseconds (signed)
-            //   bits 32..35  month (1-12)
-            //   bit  36      isFixedDateRule
-            //   bits 37..41  day (1-31)                        - fixed date rules only
-            //   bits 37..39  week (1-5)                        - floating date rules only
-            //   bits 40..42  day of week (0-6)                 - floating date rules only
+            //   bits  0..35  offset from midnight of the transition day, in milliseconds (signed)
+            //   bits 36..39  month (1-12)
+            //   bit  40      isFixedDateRule
+            //   bits 41..45  day (1-31)                        - fixed date rules only
+            //   bits 41..43  week (1-5)                        - floating date rules only
+            //   bits 44..46  day of week (0-6)                 - floating date rules only
             //
             // The offset may lie outside [0, 1 day) to support TZ rules such as "M3.4.4/26"
             // (26 hours after midnight of the 4th Thursday of March) or "M3.5.0/-1".
             // TimeOfDay exposes the offset normalized into [0, 1 day).
+            // 36 bits also hold the offsets of zero-based day-of-year rules (see MaxDayOfYearOffsetTicks).
             //
             // default(TransitionTime) is all zero bits (month 0), which is never a valid rule.
             private readonly ulong _transitionData;
 
-            private const int OffsetBits = 32;
+            private const int OffsetBits = 36;
             private const int MonthBits = 4;
             private const int DayBits = 5;
             private const int WeekBits = 3;
             private const int DayOfWeekBits = 3;
 
-            private const int MonthShift = OffsetBits;                     // 32
-            private const int FixedDateRuleShift = MonthShift + MonthBits; // 36
-            private const int DayShift = FixedDateRuleShift + 1;           // 37
-            private const int WeekShift = FixedDateRuleShift + 1;          // 37 (shares bits with Day)
-            private const int DayOfWeekShift = WeekShift + WeekBits;       // 40
+            private const int MonthShift = OffsetBits;                     // 36
+            private const int FixedDateRuleShift = MonthShift + MonthBits; // 40
+            private const int DayShift = FixedDateRuleShift + 1;           // 41
+            private const int WeekShift = FixedDateRuleShift + 1;          // 41 (shares bits with Day)
+            private const int DayOfWeekShift = WeekShift + WeekBits;       // 44
 
+            private const ulong OffsetMask = (1UL << OffsetBits) - 1;
             private const ulong MonthMask = ((1UL << MonthBits) - 1) << MonthShift;
             private const ulong FixedDateRuleBit = 1UL << FixedDateRuleShift;
             private const ulong DayMask = ((1UL << DayBits) - 1) << DayShift;
@@ -51,10 +53,16 @@ namespace System
             // See https://www.rfc-editor.org/rfc/rfc9636.html#section-3.3.2
             internal const long MaxOffsetTicks = (167 * TimeSpan.TicksPerHour) + (59 * TimeSpan.TicksPerMinute) + (59 * TimeSpan.TicksPerSecond);
 
+            // TZ rule dates of the form "n" are a zero-based day of the year (0..365) that counts February 29 in leap years,
+            // so no month and day describe them in every year. They are represented as a fixed date rule on January 1 whose
+            // offset adds n days to the transition time, which can exceed MaxOffsetTicks by up to 365 days.
+            // See https://www.rfc-editor.org/rfc/rfc9636.html#section-3.3.1
+            internal const long MaxDayOfYearOffsetTicks = (365 * TimeSpan.TicksPerDay) + MaxOffsetTicks;
+
             /// <summary>
-            /// Offset milliseconds (low 32 bits of _transitionData) as a signed integer.
+            /// Offset milliseconds (low <see cref="OffsetBits"/> bits of _transitionData), sign-extended.
             /// </summary>
-            private int OffsetMilliseconds => (int)_transitionData;
+            private long OffsetMilliseconds => (long)(_transitionData << (64 - OffsetBits)) >> (64 - OffsetBits);
 
             /// <summary>
             /// Gets the time of day at which the transition occurs, normalized into the range [00:00:00, 24:00:00).
@@ -71,6 +79,10 @@ namespace System
             /// Unlike <see cref="TimeOfDay"/>, this value may be negative or exceed one day,
             /// in which case the transition occurs on an earlier or later day.
             /// </summary>
+            /// <remarks>
+            /// A rule read from a TZif file that uses a zero-based day of the year (a TZ "n" date) is a fixed date rule
+            /// on January 1 whose offset includes those days, so its offset can be up to 365 days longer.
+            /// </remarks>
             public TimeSpan Offset => new(OffsetMilliseconds * TimeSpan.TicksPerMillisecond);
 
             /// <summary>
@@ -139,7 +151,7 @@ namespace System
             /// </summary>
             private static ulong Pack(long offsetTicks, int month, int week, int day, DayOfWeek dayOfWeek, bool isFixedDateRule)
             {
-                ulong data = (uint)(int)(offsetTicks / TimeSpan.TicksPerMillisecond) | ((ulong)month << MonthShift);
+                ulong data = ((ulong)(offsetTicks / TimeSpan.TicksPerMillisecond) & OffsetMask) | ((ulong)month << MonthShift);
                 if (isFixedDateRule)
                 {
                     data |= FixedDateRuleBit | ((ulong)day << DayShift);
@@ -184,9 +196,37 @@ namespace System
             }
 
             /// <summary>
+            /// Creates the transition for a TZ "n" date: <paramref name="offset"/> after midnight of the zero-based
+            /// <paramref name="dayOfYear"/> (0 through 365, counting February 29 in leap years).
+            /// </summary>
+            internal static TransitionTime CreateDayOfYearRule(int dayOfYear, TimeSpan offset)
+            {
+                if (dayOfYear is < 0 or > 365)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(dayOfYear));
+                }
+
+                ValidateTransitionTime(timeOfDay: null, 1, 1, 1, DayOfWeek.Sunday, offset);
+                return new TransitionTime((dayOfYear * TimeSpan.TicksPerDay) + offset.Ticks, 1, 1, 1, DayOfWeek.Sunday, isFixedDateRule: true);
+            }
+
+            /// <summary>
+            /// Creates a fixed date transition from serialized data, which may also be a day-of-year rule (see <see cref="MaxDayOfYearOffsetTicks"/>).
+            /// </summary>
+            internal static TransitionTime CreateFixedDateRuleFromSerializedData(TimeSpan offset, int month, int day)
+            {
+                ValidateTransitionTime(timeOfDay: null, month, 1, day, DayOfWeek.Sunday, offset, GetMaxOffsetTicks(month, day, isFixedDateRule: true));
+                return new TransitionTime(offset.Ticks, month, 1, day, DayOfWeek.Sunday, isFixedDateRule: true);
+            }
+
+            // Day-of-year rules are fixed date rules on January 1 with offsets of up to MaxDayOfYearOffsetTicks.
+            private static long GetMaxOffsetTicks(int month, int day, bool isFixedDateRule) =>
+                isFixedDateRule && month == 1 && day == 1 ? MaxDayOfYearOffsetTicks : MaxOffsetTicks;
+
+            /// <summary>
             /// Helper function that validates a TransitionTime instance.
             /// </summary>
-            private static void ValidateTransitionTime(DateTime? timeOfDay, int month, int week, int day, DayOfWeek dayOfWeek, TimeSpan? offset)
+            private static void ValidateTransitionTime(DateTime? timeOfDay, int month, int week, int day, DayOfWeek dayOfWeek, TimeSpan? offset, long maxOffsetTicks = MaxOffsetTicks)
             {
                 if (timeOfDay.HasValue && timeOfDay.Value.Kind != DateTimeKind.Unspecified)
                 {
@@ -227,7 +267,7 @@ namespace System
 
                 if (offset is not null)
                 {
-                    if (offset.Value.Ticks is < -MaxOffsetTicks or > MaxOffsetTicks)
+                    if (offset.Value.Ticks < -MaxOffsetTicks || offset.Value.Ticks > maxOffsetTicks)
                     {
                         throw new ArgumentOutOfRangeException(nameof(offset), SR.ArgumentOutOfRange_TransitionTimeOffset);
                     }
@@ -298,7 +338,7 @@ namespace System
 
                 try
                 {
-                    ValidateTransitionTime(timeOfDay, month, week, day, dayOfWeek, offset);
+                    ValidateTransitionTime(timeOfDay, month, week, day, dayOfWeek, offset, GetMaxOffsetTicks(month, day, isFixedDateRule));
                 }
                 catch (ArgumentException e)
                 {

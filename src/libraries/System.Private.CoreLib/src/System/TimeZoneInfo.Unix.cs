@@ -518,6 +518,21 @@ namespace System
                     rules = null;
                 }
             }
+            else if (!string.IsNullOrEmpty(futureTransitionsPosixFormat))
+            {
+                // With no explicit transitions, the footer's recurring rule applies to every timestamp (RFC 9636 section 3.2).
+                // A footer without daylight saving time adds nothing to the fixed base offset, so it produces no rule.
+                AdjustmentRule? r = TZif_CreateAdjustmentRuleForPosixFormat(futureTransitionsPosixFormat, DateTime.MinValue, baseUtcOffset);
+                if (r is not null && !r.NoDaylightTransitions)
+                {
+                    if (!IsValidAdjustmentRuleOffset(baseUtcOffset, r))
+                    {
+                        NormalizeAdjustmentRuleOffset(baseUtcOffset, ref r);
+                    }
+
+                    rules = [r];
+                }
+            }
         }
 
         private static void TZif_GenerateAdjustmentRule(ref int index, TimeSpan timeZoneBaseUtcOffset, List<AdjustmentRule> rulesList, DateTime[] dts,
@@ -919,12 +934,16 @@ namespace System
                     // For example if n is specified as 60, this means in leap year the rule will start at Mar 1,
                     // while in non leap year the rule will start at Mar 2.
                     //
-                    // This n Julian day format is very uncommon and mostly  used for convenience to specify dates like January 1st
-                    // which we can support without any major modification to the Adjustment rules. We'll support this rule  for day
-                    // numbers less than 59 (up to Feb 28). Otherwise we'll skip this POSIX rule.
-                    // We've never encountered any time zone file using this format for days beyond Feb 28.
+                    // Days before February 29 (n < 59) fall on the same month and day in every year, so they are a plain
+                    // fixed date rule. Later days, through 365 (January 1 of the next common year), are January 1 plus n days.
 
-                    if (int.TryParse(date, out int julianDay) && julianDay < 59)
+                    if (!int.TryParse(date, NumberStyles.None, CultureInfo.InvariantCulture, out int julianDay) || julianDay > 365)
+                    {
+                        // Since we can't support this rule, return null to indicate to skip the POSIX rule.
+                        return null;
+                    }
+
+                    if (julianDay < 59)
                     {
                         int d, m;
                         if (julianDay <= 30) // January
@@ -941,8 +960,7 @@ namespace System
                         return TransitionTime.CreateFixedDateRule(ParseTransitionOffset(time), m, d);
                     }
 
-                    // Since we can't support this rule, return null to indicate to skip the POSIX rule.
-                    return null;
+                    return TransitionTime.CreateDayOfYearRule(julianDay, ParseTransitionOffset(time));
                 }
 
                 // Julian day

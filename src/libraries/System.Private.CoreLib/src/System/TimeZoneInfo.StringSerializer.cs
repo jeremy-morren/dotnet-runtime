@@ -721,7 +721,7 @@ namespace System
                             int fixedMonth = GetNextInt32Value();
                             int fixedDay = GetNextInt32Value();
                             return readOffset
-                                ? TransitionTime.CreateFixedDateRule(new TimeSpan(fixedTicks), fixedMonth, fixedDay)
+                                ? TransitionTime.CreateFixedDateRuleFromSerializedData(new TimeSpan(fixedTicks), fixedMonth, fixedDay)
                                 : TransitionTime.CreateFixedDateRule(new DateTime(fixedTicks), fixedMonth, fixedDay);
 
                         case "W":

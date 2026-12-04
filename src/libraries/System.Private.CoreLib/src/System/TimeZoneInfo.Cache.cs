@@ -675,7 +675,7 @@ namespace System
                     new DateTime(year, 1, 1).Ticks :
                     TransitionTimeToTicks(year, rule.DaylightTransitionStart);
 
-                return IsInYear(startTicks)
+                return IsInYear(startTicks, year)
                        && (startTicks - standardOffsetTicks) <= (spilledTicks - daylightOffsetTicks);
             }
 
@@ -685,16 +685,16 @@ namespace System
                 long endTicks = TransitionTimeToTicks(year, rule.DaylightTransitionEnd);
 
                 return !rule.IsEndDateMarkerForEndOfYear()
-                       && IsInYear(endTicks)
+                       && IsInYear(endTicks, year)
                        && (endTicks - daylightOffsetTicks) >= (spilledTicks - standardOffsetTicks);
             }
 
             return false;
-
-            bool IsInYear(long ticks) =>
-                ticks >= new DateTime(year, 1, 1).Ticks &&
-                (year >= MaxYear ? ticks <= DateTime.MaxValue.Ticks : ticks < new DateTime(year + 1, 1, 1).Ticks);
         }
+
+        private static bool IsInYear(long ticks, int year) =>
+            ticks >= new DateTime(year, 1, 1).Ticks &&
+            (year >= MaxYear ? ticks <= DateTime.MaxValue.Ticks : ticks < new DateTime(year + 1, 1, 1).Ticks);
 
         /// <summary>
         /// Helper function that converts a year and TransitionTime into a DateTime.
@@ -774,6 +774,101 @@ namespace System
         }
 
         /// <summary>
+        /// Determines whether the year's transitions can be built from the rule's transition events alone.
+        /// </summary>
+        /// <remarks>
+        /// This applies to rules with a transition offset that is negative or longer than a day (TZ rules such as
+        /// "M3.4.4/26" or "M12.5.0/48"), which can move a transition into another calendar year and so give a year zero or
+        /// two starts or ends. The rule must also govern the years on either side, so that no other rule contributes.
+        /// </remarks>
+        private static bool CanCacheTransitionsFromEvents(int year, AdjustmentRule rule) =>
+            !rule.NoDaylightTransitions &&
+            (rule.DaylightTransitionStart.HasDayShift || rule.DaylightTransitionEnd.HasDayShift) &&
+            rule.DateStart.Year < year &&
+            (rule.DateEnd.Year > year || rule.DateEnd >= DateTime.MaxValue.Date);
+
+        /// <summary>
+        /// Adds the transitions covering the local and UTC year by sorting the rule's start and end transitions from the
+        /// surrounding rule years by their UTC instants.
+        /// </summary>
+        /// <remarks>
+        /// A start transition is in standard time and an end transition in daylight saving time (RFC 9636 section 3.3.1).
+        /// An end and a start at the same instant leave daylight saving time in effect, as in the year-round daylight
+        /// saving time rules "EST5EDT,0/0,J365/25" and "XXX3EDT4,0/0,J365/23". Transition instants are computed before
+        /// they are clamped to the DateTime range, so a transition shortly after DateTime.MaxValue in local time still
+        /// takes effect at its UTC instant.
+        /// </remarks>
+        private void AddTransitionsFromEvents(int year, AdjustmentRule rule, ref TimeTransition[] transitions, ref int transitionCount)
+        {
+            long standardOffsetTicks = GetTransitionUtcOffsetTicks(rule);
+            long daylightOffsetTicks = GetTransitionUtcOffsetTicks(rule, includeDaylightDelta: true);
+
+            // Cover the local and UTC year with a margin larger than any UTC offset.
+            const long Margin = 2 * TimeSpan.TicksPerDay;
+            long spanStart = Math.Max(0, new DateTime(year, 1, 1).Ticks - Margin);
+            long spanEnd = year < MaxYear ? new DateTime(year + 1, 1, 1).Ticks + Margin - 1 : DateTime.MaxTicks;
+
+            // A transition offset is at most a week (or a year for day-of-year rules) from its rule year, so the rule years
+            // from two before to one after the year provide every transition in the span and the one in effect before it.
+            Span<(long Ticks, bool IsStart)> events = stackalloc (long, bool)[8];
+            int eventCount = 0;
+            for (int ruleYear = Math.Max(Math.Max(1, rule.DateStart.Year), year - 2); ruleYear <= Math.Min(MaxYear, year + 1); ruleYear++)
+            {
+                AddEvent(events, ref eventCount, (TransitionTimeToTicks(ruleYear, rule.DaylightTransitionStart) - standardOffsetTicks, true));
+                AddEvent(events, ref eventCount, (TransitionTimeToTicks(ruleYear, rule.DaylightTransitionEnd) - daylightOffsetTicks, false));
+            }
+
+            // The state at the start of the span is set by the last transition before it, or else implied by the first one.
+            int i = 0;
+            bool daylight = eventCount > 0 && !events[0].IsStart;
+            while (i < eventCount && events[i].Ticks <= spanStart)
+            {
+                daylight = events[i].IsStart;
+                i++;
+            }
+
+            long current = spanStart;
+            for (; i < eventCount && events[i].Ticks <= spanEnd; i++)
+            {
+                if (events[i].IsStart == daylight)
+                {
+                    continue; // already in effect
+                }
+
+                if (events[i].Ticks > current)
+                {
+                    AddTransition(ref transitions, ref transitionCount, CreateRuleTransition(current, events[i].Ticks - 1, rule, daylight));
+                    current = events[i].Ticks;
+                }
+
+                daylight = events[i].IsStart;
+            }
+
+            AddTransition(ref transitions, ref transitionCount, CreateRuleTransition(current, spanEnd, rule, daylight));
+
+            // Inserts in order of UTC instant; an end sorts before a start at the same instant.
+            static void AddEvent(Span<(long Ticks, bool IsStart)> events, ref int count, (long Ticks, bool IsStart) item)
+            {
+                int index = count++;
+                while (index > 0 &&
+                    (events[index - 1].Ticks > item.Ticks || (events[index - 1].Ticks == item.Ticks && events[index - 1].IsStart && !item.IsStart)))
+                {
+                    events[index] = events[index - 1];
+                    index--;
+                }
+
+                events[index] = item;
+            }
+
+            static TimeTransition CreateRuleTransition(long startTicks, long endTicks, AdjustmentRule rule, bool daylight) =>
+                new TimeTransition(
+                    new DateTime(startTicks, DateTimeKind.Utc),
+                    new DateTime(endTicks, DateTimeKind.Utc),
+                    daylight ? GetRuleFullUtcOffset(rule) : rule.BaseUtcOffsetDelta,
+                    daylight && rule.HasDaylightSaving);
+        }
+
+        /// <summary>
         /// Caches the time zone transitions for a specific year.
         /// </summary>
         /// <param name="year">The year for which to cache transitions.</param>
@@ -798,7 +893,11 @@ namespace System
             TimeTransition[] allTransitions = ArrayPool<TimeTransition>.Shared.Rent(InitialTransitionsCount);
 
             AdjustmentRule rule = _adjustmentRules[ruleIndex];
-            if (rule.NoDaylightTransitions)
+            if (CanCacheTransitionsFromEvents(year, rule))
+            {
+                AddTransitionsFromEvents(year, rule, ref allTransitions, ref transitionCount);
+            }
+            else if (rule.NoDaylightTransitions)
             {
                 //
                 // Linux rule, date start and end are stored in UTC
@@ -1129,9 +1228,20 @@ namespace System
 
                                     if (previousYearEndUtc.Ticks < startOfCurrentYearUtc.Ticks - 1)
                                     {
-                                        // Gap between the last year transition end and current year transition start. no daylight
+                                        // Gap between the last year transition end and current year transition start. no daylight,
+                                        // unless the year's start marker comes from a TZ rule ("0/0"), which starts daylight saving
+                                        // time at 00:00 standard time (RFC 9636 section 3.3.1). When the previous year's daylight
+                                        // saving time lasts until then, as in the year-round rule "XXX3EDT4,0/0,J365/23" with a
+                                        // negative daylight delta, no standard time occurs in between.
+                                        bool daylightContinues = startWithDaylightOn && ReferenceEquals(previousRule, rule) &&
+                                            previousYearEndUtc.Ticks >= currentYearStart.Ticks - GetTransitionUtcOffsetTicks(rule);
+
                                         AddTransition(ref allTransitions, ref transitionCount,
-                                            new TimeTransition(previousYearEndUtc, startOfCurrentYearUtc.AddTicks(-1), previousRule.BaseUtcOffsetDelta, false));
+                                            new TimeTransition(
+                                                previousYearEndUtc,
+                                                startOfCurrentYearUtc.AddTicks(-1),
+                                                daylightContinues ? GetRuleFullUtcOffset(rule) : previousRule.BaseUtcOffsetDelta,
+                                                daylightContinues && rule.HasDaylightSaving));
                                     }
                                 }
                                 else // previousYearStart > previousYearEnd
@@ -1368,15 +1478,6 @@ namespace System
                     DateTime endOfCurrentYear = year < MaxYear ? new DateTime(year + 1, 1, 1).AddTicks(-1) : DateTime.MaxValue;
                     long endOfCurrentYearUtcTicks = endOfCurrentYear.Ticks - GetTransitionUtcOffsetTicks(rule, includeDaylightDelta: true);
                     DateTime endOfCurrentYearUtc = SafeCreateDateTimeFromTicks(endOfCurrentYearUtcTicks, DateTimeKind.Utc);
-
-                    // In the last representable year, a shifted end transition can fall after DateTime.MaxValue. The daylight
-                    // time that starts this year then lasts to the end of the range instead of ending with the local year.
-                    if (year >= MaxYear &&
-                        !rule.IsEndDateMarkerForEndOfYear() &&
-                        TransitionTimeToTicks(year, rule.DaylightTransitionEnd) > DateTime.MaxValue.Ticks)
-                    {
-                        endOfCurrentYearUtc = new DateTime(DateTime.MaxValue.Ticks, DateTimeKind.Utc);
-                    }
 
                     AddTransition(ref allTransitions, ref transitionCount,
                         new TimeTransition(startOfCurrentYearUtc, utcEnd, GetRuleFullUtcOffset(rule), rule.HasDaylightSaving));

@@ -2663,7 +2663,9 @@ namespace System.Tests
         [InlineData("<+00>0<+01>,30/0,J365/25", 31, 1, true)]
         [InlineData("<+00>0<+01>,31/0,J365/25", 1, 2, true)]
         [InlineData("<+00>0<+01>,58/0,J365/25", 28, 2, true)]
-        [InlineData("<+00>0<+01>,59/0,J365/25", 0, 0, false)]
+        [InlineData("<+00>0<+01>,59/0,J365/25", 1, 1, true)]   // From day 59, January 1 plus n days (counts February 29)
+        [InlineData("<+00>0<+01>,365/0,J365/25", 1, 1, true)]
+        [InlineData("<+00>0<+01>,366/0,J365/25", 0, 0, false)]
         [InlineData("<+00>0<+01>,9999999/0,J365/25", 0, 0, false)]
         [InlineData("<+00>0<+01>,A/0,J365/25", 0, 0, false)]
         public static void NJulianRuleTest(string posixRule, int dayNumber, int monthNumber, bool shouldSucceed)
