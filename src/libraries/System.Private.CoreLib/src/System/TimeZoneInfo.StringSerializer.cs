@@ -47,6 +47,12 @@ namespace System
             // newer data.
             private const int FullFidelityRulesVersion = 1;
 
+            // Version 2 has the same layout as version 1, except the time field of a fixed ("F") or
+            // floating ("W") transition holds TransitionTime.Offset ticks, which may be negative or exceed
+            // one day, instead of TimeOfDay ticks. It is only written when some transition needs it, so
+            // output is otherwise unchanged, and older readers fall back to the legacy rules.
+            private const int FullFidelityRulesVersionWithOffset = 2;
+
             // Minimum number of separator characters a single full-fidelity rule occupies: one after each
             // of its seven numeric fields plus one after each of its two transitions (both encoded as the
             // one-character "D" form). A rule can only be longer than this, so this is used to bound the
@@ -251,6 +257,8 @@ namespace System
                     // NoDaylightTransitions marker. Anything else (produced on Unix) loses information when
                     // projected through GetAdjustmentRules().
                     if (internalRule.NoDaylightTransitions ||
+                        internalRule.DaylightTransitionStart.HasDayShift ||
+                        internalRule.DaylightTransitionEnd.HasDayShift ||
                         internalRule.DateStart.Kind == DateTimeKind.Utc ||
                         internalRule.DateEnd.Kind == DateTimeKind.Utc ||
                         internalRule.BaseUtcOffsetDelta.Ticks % TimeSpan.TicksPerMinute != 0 ||
@@ -270,8 +278,15 @@ namespace System
             /// </summary>
             private static void SerializeFullFidelityRules(AdjustmentRule[] rules, ref ValueStringBuilder serializedText)
             {
+                bool writeOffsets = false;
+                foreach (AdjustmentRule rule in rules)
+                {
+                    writeOffsets |= rule.DaylightTransitionStart.HasDayShift;
+                    writeOffsets |= rule.DaylightTransitionEnd.HasDayShift;
+                }
+
                 serializedText.Append(FullFidelityRulesMarker);
-                AppendInt32Value(FullFidelityRulesVersion, ref serializedText);
+                AppendInt32Value(writeOffsets ? FullFidelityRulesVersionWithOffset : FullFidelityRulesVersion, ref serializedText);
                 AppendInt32Value(rules.Length, ref serializedText);
 
                 foreach (AdjustmentRule rule in rules)
@@ -283,15 +298,15 @@ namespace System
                     AppendInt64Value(rule.DaylightDelta.Ticks, ref serializedText);
                     AppendInt64Value(rule.BaseUtcOffsetDelta.Ticks, ref serializedText);
                     AppendInt32Value(rule.NoDaylightTransitions ? 1 : 0, ref serializedText);
-                    SerializeFullFidelityTransitionTime(rule.DaylightTransitionStart, ref serializedText);
-                    SerializeFullFidelityTransitionTime(rule.DaylightTransitionEnd, ref serializedText);
+                    SerializeFullFidelityTransitionTime(rule.DaylightTransitionStart, writeOffsets, ref serializedText);
+                    SerializeFullFidelityTransitionTime(rule.DaylightTransitionEnd, writeOffsets, ref serializedText);
                 }
             }
 
             /// <summary>
             /// Serializes a TransitionTime with full fidelity, including empty (default) transitions.
             /// </summary>
-            private static void SerializeFullFidelityTransitionTime(TransitionTime transition, ref ValueStringBuilder serializedText)
+            private static void SerializeFullFidelityTransitionTime(TransitionTime transition, bool writeOffset, ref ValueStringBuilder serializedText)
             {
                 if (transition == default)
                 {
@@ -304,7 +319,7 @@ namespace System
                 {
                     serializedText.Append('F');
                     serializedText.Append(Sep);
-                    AppendInt64Value(transition.TimeOfDay.Ticks, ref serializedText);
+                    AppendInt64Value(writeOffset ? transition.Offset.Ticks : transition.TimeOfDay.Ticks, ref serializedText);
                     AppendInt32Value(transition.Month, ref serializedText);
                     AppendInt32Value(transition.Day, ref serializedText);
                 }
@@ -312,7 +327,7 @@ namespace System
                 {
                     serializedText.Append('W');
                     serializedText.Append(Sep);
-                    AppendInt64Value(transition.TimeOfDay.Ticks, ref serializedText);
+                    AppendInt64Value(writeOffset ? transition.Offset.Ticks : transition.TimeOfDay.Ticks, ref serializedText);
                     AppendInt32Value(transition.Month, ref serializedText);
                     AppendInt32Value(transition.Week, ref serializedText);
                     AppendInt32Value((int)transition.DayOfWeek, ref serializedText);
@@ -614,7 +629,7 @@ namespace System
                 _state = State.StartOfToken;
 
                 int version = GetNextInt32Value();
-                if (version != FullFidelityRulesVersion)
+                if (version is not (FullFidelityRulesVersion or FullFidelityRulesVersionWithOffset))
                 {
                     // A trailer written by a newer runtime using a layout this reader does not understand.
                     // Ignore it and keep the legacy rules rather than misparsing the newer data.
@@ -634,7 +649,7 @@ namespace System
                 AdjustmentRule[] rules = new AdjustmentRule[count];
                 for (int i = 0; i < count; i++)
                 {
-                    rules[i] = GetNextFullFidelityAdjustmentRuleValue();
+                    rules[i] = GetNextFullFidelityAdjustmentRuleValue(version == FullFidelityRulesVersionWithOffset);
                 }
                 return rules;
             }
@@ -642,7 +657,7 @@ namespace System
             /// <summary>
             /// Reads a single full-fidelity AdjustmentRule.
             /// </summary>
-            private AdjustmentRule GetNextFullFidelityAdjustmentRuleValue()
+            private AdjustmentRule GetNextFullFidelityAdjustmentRuleValue(bool readOffsets)
             {
                 long dateStartTicks = GetNextInt64Value();
                 int dateStartKind = GetNextInt32Value();
@@ -656,8 +671,8 @@ namespace System
                     // The writer only emits 0 or 1; reject any other value rather than treating it as true.
                     throw new SerializationException(SR.Serialization_InvalidData);
                 }
-                TransitionTime daylightStart = GetNextFullFidelityTransitionTimeValue();
-                TransitionTime daylightEnd = GetNextFullFidelityTransitionTimeValue();
+                TransitionTime daylightStart = GetNextFullFidelityTransitionTimeValue(readOffsets);
+                TransitionTime daylightEnd = GetNextFullFidelityTransitionTimeValue(readOffsets);
 
                 try
                 {
@@ -682,7 +697,7 @@ namespace System
             /// <summary>
             /// Reads a full-fidelity TransitionTime, including empty (default) transitions.
             /// </summary>
-            private TransitionTime GetNextFullFidelityTransitionTimeValue()
+            private TransitionTime GetNextFullFidelityTransitionTimeValue(bool readOffset)
             {
                 string kind = GetNextStringValue();
                 try
@@ -696,14 +711,18 @@ namespace System
                             long fixedTicks = GetNextInt64Value();
                             int fixedMonth = GetNextInt32Value();
                             int fixedDay = GetNextInt32Value();
-                            return TransitionTime.CreateFixedDateRule(new DateTime(fixedTicks), fixedMonth, fixedDay);
+                            return readOffset
+                                ? TransitionTime.CreateFixedDateRule(new TimeSpan(fixedTicks), fixedMonth, fixedDay)
+                                : TransitionTime.CreateFixedDateRule(new DateTime(fixedTicks), fixedMonth, fixedDay);
 
                         case "W":
                             long floatingTicks = GetNextInt64Value();
                             int floatingMonth = GetNextInt32Value();
                             int floatingWeek = GetNextInt32Value();
-                            int floatingDayOfWeek = GetNextInt32Value();
-                            return TransitionTime.CreateFloatingDateRule(new DateTime(floatingTicks), floatingMonth, floatingWeek, (DayOfWeek)floatingDayOfWeek);
+                            DayOfWeek floatingDayOfWeek = (DayOfWeek)GetNextInt32Value();
+                            return readOffset
+                                ? TransitionTime.CreateFloatingDateRule(new TimeSpan(floatingTicks), floatingMonth, floatingWeek, floatingDayOfWeek)
+                                : TransitionTime.CreateFloatingDateRule(new DateTime(floatingTicks), floatingMonth, floatingWeek, floatingDayOfWeek);
 
                         default:
                             throw new SerializationException(SR.Serialization_InvalidData);

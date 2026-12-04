@@ -11,66 +11,184 @@ namespace System
         [Serializable]
         public readonly struct TransitionTime : IEquatable<TransitionTime>, ISerializable, IDeserializationCallback
         {
-            private readonly DateTime _timeOfDay;
-            private readonly byte _month;
-            private readonly byte _week;
-            private readonly byte _day;
-            private readonly DayOfWeek _dayOfWeek;
-            private readonly bool _isFixedDateRule;
+            // All state is packed into a single ulong:
+            //
+            //   bits  0..31  offset from midnight of the transition day, in milliseconds (signed)
+            //   bits 32..35  month (1-12)
+            //   bit  36      isFixedDateRule
+            //   bits 37..41  day (1-31)                        - fixed date rules only
+            //   bits 37..39  week (1-5)                        - floating date rules only
+            //   bits 40..42  day of week (0-6)                 - floating date rules only
+            //
+            // The offset may lie outside [0, 1 day) to support TZ rules such as "M3.4.4/26"
+            // (26 hours after midnight of the 4th Thursday of March) or "M3.5.0/-1".
+            // TimeOfDay exposes the offset normalized into [0, 1 day).
+            //
+            // default(TransitionTime) is all zero bits (month 0), which is never a valid rule.
+            private readonly ulong _transitionData;
 
-            public DateTime TimeOfDay => _timeOfDay;
+            private const int OffsetBits = 32;
+            private const int MonthBits = 4;
+            private const int DayBits = 5;
+            private const int WeekBits = 3;
+            private const int DayOfWeekBits = 3;
 
-            public int Month => _month;
+            private const int MonthShift = OffsetBits;                     // 32
+            private const int FixedDateRuleShift = MonthShift + MonthBits; // 36
+            private const int DayShift = FixedDateRuleShift + 1;           // 37
+            private const int WeekShift = FixedDateRuleShift + 1;          // 37 (shares bits with Day)
+            private const int DayOfWeekShift = WeekShift + WeekBits;       // 40
 
-            public int Week => _week;
+            private const ulong MonthMask = ((1UL << MonthBits) - 1) << MonthShift;
+            private const ulong FixedDateRuleBit = 1UL << FixedDateRuleShift;
+            private const ulong DayMask = ((1UL << DayBits) - 1) << DayShift;
+            private const ulong WeekMask = ((1UL << WeekBits) - 1) << WeekShift;
+            private const ulong DayOfWeekMask = ((1UL << DayOfWeekBits) - 1) << DayOfWeekShift;
 
-            public int Day => _day;
+            // TZ rule transition times have the POSIX format [+|-]hh[:mm[:ss]], where mm and ss range from 00 to 59.
+            // RFC 9636 (TZif version 3+; formerly RFC 8536) extends the hours part from 0..24 to -167..167, so the
+            // largest valid magnitude is 167:59:59 (inclusive).
+            // See https://www.rfc-editor.org/rfc/rfc9636.html#section-3.3.2
+            internal const long MaxOffsetTicks = (167 * TimeSpan.TicksPerHour) + (59 * TimeSpan.TicksPerMinute) + (59 * TimeSpan.TicksPerSecond);
 
-            public DayOfWeek DayOfWeek => _dayOfWeek;
+            /// <summary>
+            /// Offset milliseconds (low 32 bits of _transitionData) as a signed integer.
+            /// </summary>
+            private int OffsetMilliseconds => (int)_transitionData;
 
-            public bool IsFixedDateRule => _isFixedDateRule;
+            /// <summary>
+            /// Gets the time of day at which the transition occurs, normalized into the range [00:00:00, 24:00:00).
+            /// </summary>
+            /// <remarks>
+            /// Only the time component is meaningful (the date component is always January 1, 0001).
+            /// If <see cref="Offset"/> is negative or one day or longer, the transition occurs on an earlier or later day
+            /// than the one identified by the date rule, and this value gives only the time of day on that day.
+            /// </remarks>
+            public DateTime TimeOfDay => ToTimeOfDay(OffsetMilliseconds * TimeSpan.TicksPerMillisecond);
+
+            /// <summary>
+            /// Gets the offset of the transition from midnight of the transition day.
+            /// Unlike <see cref="TimeOfDay"/>, this value may be negative or exceed one day,
+            /// in which case the transition occurs on an earlier or later day.
+            /// </summary>
+            public TimeSpan Offset => new(OffsetMilliseconds * TimeSpan.TicksPerMillisecond);
+
+            /// <summary>
+            /// Gets the month (1 through 12) in which the transition occurs.
+            /// </summary>
+            public int Month => (int)((_transitionData & MonthMask) >> MonthShift);
+
+            /// <summary>
+            /// Gets the week of the month (1 through 5) in which a floating date transition occurs; 5 means the last such week.
+            /// </summary>
+            /// <remarks>Always 1 for fixed date rules.</remarks>
+            public int Week => IsFixedDateRule ? 1 : (int)((_transitionData & WeekMask) >> WeekShift);
+
+            /// <summary>
+            /// Gets the day of the month (1 through 31) on which a fixed date transition occurs.
+            /// </summary>
+            /// <remarks>
+            /// Always 1 for floating date rules, except for <c>default(TransitionTime)</c>, which reports 0.
+            /// </remarks>
+            public int Day =>
+                IsFixedDateRule ? (int)((_transitionData & DayMask) >> DayShift) : (_transitionData == 0 ? 0 : 1);
+
+            /// <summary>
+            /// Gets the day of the week on which a floating date transition occurs.
+            /// </summary>
+            /// <remarks>Always <see cref="DayOfWeek.Sunday"/> for fixed date rules.</remarks>
+            public DayOfWeek DayOfWeek =>
+                IsFixedDateRule ? DayOfWeek.Sunday : (DayOfWeek)((_transitionData & DayOfWeekMask) >> DayOfWeekShift);
+
+            /// <summary>
+            /// Gets a value indicating whether the transition occurs on a fixed date (<see cref="Month"/> and <see cref="Day"/>)
+            /// rather than a floating date (<see cref="Week"/>, <see cref="DayOfWeek"/> and <see cref="Month"/>).
+            /// </summary>
+            public bool IsFixedDateRule => (_transitionData & FixedDateRuleBit) != 0;
+
+            /// <summary>
+            /// Whether the transition's offset lies outside [0, 1 day) so <see cref="TimeOfDay" /> alone can't represent it.
+            /// </summary>
+            internal bool HasDayShift => Offset.Ticks != TimeOfDay.Ticks;
 
             public override bool Equals([NotNullWhen(true)] object? obj) =>
-                obj is TransitionTime && Equals((TransitionTime)obj);
+                obj is TransitionTime time && Equals(time);
 
             public static bool operator ==(TransitionTime t1, TransitionTime t2) => t1.Equals(t2);
 
             public static bool operator !=(TransitionTime t1, TransitionTime t2) => !t1.Equals(t2);
 
-            public bool Equals(TransitionTime other) =>
-                _isFixedDateRule == other._isFixedDateRule &&
-                _timeOfDay == other._timeOfDay &&
-                _month == other._month &&
-                (other._isFixedDateRule ?
-                    _day == other._day :
-                    _week == other._week && _dayOfWeek == other._dayOfWeek);
+            // Fields not used by a rule kind are never set, so the packed representation is canonical.
+            public bool Equals(TransitionTime other) => _transitionData == other._transitionData;
 
-            public override int GetHashCode() => (int)_month ^ (int)_week << 8;
+            public override int GetHashCode() => _transitionData.GetHashCode();
 
-            private TransitionTime(DateTime timeOfDay, int month, int week, int day, DayOfWeek dayOfWeek, bool isFixedDateRule)
+            private static DateTime ToTimeOfDay(long offsetTicks)
             {
-                ValidateTransitionTime(timeOfDay, month, week, day, dayOfWeek);
-
-                _timeOfDay = timeOfDay;
-                _month = (byte)month;
-                _week = (byte)week;
-                _day = (byte)day;
-                _dayOfWeek = dayOfWeek;
-                _isFixedDateRule = isFixedDateRule;
+                long ticks = offsetTicks % TimeSpan.TicksPerDay;
+                return new DateTime(ticks < 0 ? ticks + TimeSpan.TicksPerDay : ticks);
             }
 
-            public static TransitionTime CreateFixedDateRule(DateTime timeOfDay, int month, int day) =>
-                new TransitionTime(timeOfDay, month, 1, day, DayOfWeek.Sunday, isFixedDateRule: true);
+            private TransitionTime(long offsetTicks, int month, int week, int day, DayOfWeek dayOfWeek, bool isFixedDateRule)
+            {
+                _transitionData = Pack(offsetTicks, month, week, day, dayOfWeek, isFixedDateRule);
+            }
 
-            public static TransitionTime CreateFloatingDateRule(DateTime timeOfDay, int month, int week, DayOfWeek dayOfWeek) =>
-                new TransitionTime(timeOfDay, month, week, 1, dayOfWeek, isFixedDateRule: false);
+            /// <summary>
+            /// Packs the transition time components into a single ulong.
+            /// </summary>
+            private static ulong Pack(long offsetTicks, int month, int week, int day, DayOfWeek dayOfWeek, bool isFixedDateRule)
+            {
+                ulong data = (uint)(int)(offsetTicks / TimeSpan.TicksPerMillisecond) | ((ulong)month << MonthShift);
+                if (isFixedDateRule)
+                {
+                    data |= FixedDateRuleBit | ((ulong)day << DayShift);
+                }
+                else
+                {
+                    data |= ((ulong)week << WeekShift) | ((ulong)dayOfWeek << DayOfWeekShift);
+                }
+                return data;
+            }
+
+            public static TransitionTime CreateFixedDateRule(DateTime timeOfDay, int month, int day)
+            {
+                ValidateTransitionTime(timeOfDay, month, 1, day, DayOfWeek.Sunday, offset: null);
+                return new TransitionTime(timeOfDay.Ticks, month, 1, day, DayOfWeek.Sunday, isFixedDateRule: true);
+            }
+
+            public static TransitionTime CreateFloatingDateRule(DateTime timeOfDay, int month, int week, DayOfWeek dayOfWeek)
+            {
+                ValidateTransitionTime(timeOfDay, month, week, 1, dayOfWeek, offset: null);
+                return new TransitionTime(timeOfDay.Ticks, month, week, 1, dayOfWeek, isFixedDateRule: false);
+            }
+
+            /// <summary>
+            /// Creates a fixed date transition that occurs <paramref name="offset"/> after midnight of the given day.
+            /// The offset must be in whole milliseconds and in the range -167:59:59 through 167:59:59.
+            /// </summary>
+            public static TransitionTime CreateFixedDateRule(TimeSpan offset, int month, int day)
+            {
+                ValidateTransitionTime(timeOfDay: null, month, 1, day, DayOfWeek.Sunday, offset);
+                return new TransitionTime(offset.Ticks, month, 1, day, DayOfWeek.Sunday, isFixedDateRule: true);
+            }
+
+            /// <summary>
+            /// Creates a floating date transition that occurs <paramref name="offset"/> after midnight of the given day.
+            /// The offset must be in whole milliseconds and in the range -167:59:59 through 167:59:59.
+            /// </summary>
+            public static TransitionTime CreateFloatingDateRule(TimeSpan offset, int month, int week, DayOfWeek dayOfWeek)
+            {
+                ValidateTransitionTime(timeOfDay: null, month, week, 1, dayOfWeek, offset);
+                return new TransitionTime(offset.Ticks, month, week, 1, dayOfWeek, isFixedDateRule: false);
+            }
 
             /// <summary>
             /// Helper function that validates a TransitionTime instance.
             /// </summary>
-            private static void ValidateTransitionTime(DateTime timeOfDay, int month, int week, int day, DayOfWeek dayOfWeek)
+            private static void ValidateTransitionTime(DateTime? timeOfDay, int month, int week, int day, DayOfWeek dayOfWeek, TimeSpan? offset)
             {
-                if (timeOfDay.Kind != DateTimeKind.Unspecified)
+                if (timeOfDay.HasValue && timeOfDay.Value.Kind != DateTimeKind.Unspecified)
                 {
                     throw new ArgumentException(SR.Argument_DateTimeKindMustBeUnspecified, nameof(timeOfDay));
                 }
@@ -99,55 +217,96 @@ namespace System
                     throw new ArgumentOutOfRangeException(nameof(dayOfWeek), SR.ArgumentOutOfRange_DayOfWeek);
                 }
 
-                if (timeOfDay.Ticks >= TimeSpan.TicksPerDay || (ulong)timeOfDay.Ticks % TimeSpan.TicksPerMillisecond != 0)
+                // Exactly one of timeOfDay or offset is provided.
+                if (timeOfDay is not null
+                    && (timeOfDay.Value.Ticks >= TimeSpan.TicksPerDay
+                        || (ulong)timeOfDay.Value.Ticks % TimeSpan.TicksPerMillisecond != 0))
                 {
                     throw new ArgumentException(SR.Argument_DateTimeHasTicks, nameof(timeOfDay));
+                }
+
+                if (offset is not null)
+                {
+                    if (offset.Value.Ticks is < -MaxOffsetTicks or > MaxOffsetTicks)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(offset), SR.ArgumentOutOfRange_TransitionTimeOffset);
+                    }
+
+                    if (offset.Value.Ticks % TimeSpan.TicksPerMillisecond != 0)
+                    {
+                        throw new ArgumentException(SR.Argument_TransitionTimeOffsetHasTicks, nameof(offset));
+                    }
                 }
             }
 
             void IDeserializationCallback.OnDeserialization(object? sender)
             {
-                // OnDeserialization is called after each instance of this class is deserialized.
-                // This callback method performs TransitionTime validation after being deserialized.
-
-                // On Unix, TimeZoneInfos are created with empty/default TransitionTimes, since
-                // TransitionTimes are not used on Unix. When deserializing TransitionTimes, only
-                // validate it if it isn't an empty/default instance.
-                if (this != default)
-                {
-                    try
-                    {
-                        ValidateTransitionTime(_timeOfDay, _month, _week, _day, _dayOfWeek);
-                    }
-                    catch (ArgumentException e)
-                    {
-                        throw new SerializationException(SR.Serialization_InvalidData, e);
-                    }
-                }
+                // Validation is performed in the deserialization constructor, before the values are packed
+                // (packing would otherwise silently truncate out-of-range values).
             }
 
             void ISerializable.GetObjectData(SerializationInfo info, StreamingContext context)
             {
                 ArgumentNullException.ThrowIfNull(info);
 
-                info.AddValue("TimeOfDay", _timeOfDay); // Do not rename (binary serialization)
-                info.AddValue("Month", _month); // Do not rename (binary serialization)
-                info.AddValue("Week", _week); // Do not rename (binary serialization)
-                info.AddValue("Day", _day); // Do not rename (binary serialization)
-                info.AddValue("DayOfWeek", _dayOfWeek); // Do not rename (binary serialization)
-                info.AddValue("IsFixedDateRule", _isFixedDateRule); // Do not rename (binary serialization)
+                // Only write Offset when it carries information TimeOfDay can't
+                // Hence payloads for ordinary rules (i.e. most DST rules) are unchanged and remain readable by older runtimes.
+                // Payloads for rules with offsets outside [0, 1 day) are not readable by older runtimes,
+                // but it is better to have a deserialization error than silently truncate the offset to TimeOfDay.
+                if (Offset.Ticks != TimeOfDay.Ticks)
+                {
+                    info.AddValue("Offset", Offset); // Do not rename (binary serialization)
+                }
+                else
+                {
+                    info.AddValue("TimeOfDay", TimeOfDay); // Do not rename (binary serialization)
+                }
+
+                info.AddValue("Month", (byte)Month); // Do not rename (binary serialization)
+                info.AddValue("Week", (byte)Week); // Do not rename (binary serialization)
+                info.AddValue("Day", (byte)Day); // Do not rename (binary serialization)
+                info.AddValue("DayOfWeek", DayOfWeek); // Do not rename (binary serialization)
+                info.AddValue("IsFixedDateRule", IsFixedDateRule); // Do not rename (binary serialization)
             }
 
             private TransitionTime(SerializationInfo info, StreamingContext context)
             {
                 ArgumentNullException.ThrowIfNull(info);
 
-                _timeOfDay = (DateTime)info.GetValue("TimeOfDay", typeof(DateTime))!; // Do not rename (binary serialization)
-                _month = (byte)info.GetValue("Month", typeof(byte))!; // Do not rename (binary serialization)
-                _week = (byte)info.GetValue("Week", typeof(byte))!; // Do not rename (binary serialization)
-                _day = (byte)info.GetValue("Day", typeof(byte))!; // Do not rename (binary serialization)
-                _dayOfWeek = (DayOfWeek)info.GetValue("DayOfWeek", typeof(DayOfWeek))!; // Do not rename (binary serialization)
-                _isFixedDateRule = (bool)info.GetValue("IsFixedDateRule", typeof(bool))!; // Do not rename (binary serialization)
+                // Offset was added after the original format hence absent from payloads written by older runtimes
+                // It is only written when it carries information TimeOfDay can't (rare),
+                // so most payloads (and all written by older runtimes) will carry TimeOfDay instead of Offset
+                // Hence exactly one of TimeOfDay and Offset will be present in the payload
+                DateTime? timeOfDay = (DateTime?)info.GetValueNoThrow("TimeOfDay", typeof(DateTime)); // Do not rename (binary serialization)
+                TimeSpan? offset = timeOfDay.HasValue ? null : (TimeSpan?)info.GetValue("Offset", typeof(TimeSpan)); // Do not rename (binary serialization)
+
+                byte month = (byte)info.GetValue("Month", typeof(byte))!; // Do not rename (binary serialization)
+                byte week = (byte)info.GetValue("Week", typeof(byte))!; // Do not rename (binary serialization)
+                byte day = (byte)info.GetValue("Day", typeof(byte))!; // Do not rename (binary serialization)
+                DayOfWeek dayOfWeek = (DayOfWeek)info.GetValue("DayOfWeek", typeof(DayOfWeek))!; // Do not rename (binary serialization)
+                bool isFixedDateRule = (bool)info.GetValue("IsFixedDateRule", typeof(bool))!; // Do not rename (binary serialization)
+
+                // On Unix, adjustment rules built from explicit TZif transitions (NoDaylightTransitions) carry
+                // empty/default TransitionTimes; only the final rule from the TZif footer has real ones.
+                // Only validate if this isn't an empty/default instance.
+                if (timeOfDay == default(DateTime) && offset is null
+                    && month == 0 && week == 0 && day == 0 && dayOfWeek == default && !isFixedDateRule)
+                {
+                    _transitionData = 0;
+                    return;
+                }
+
+                try
+                {
+                    ValidateTransitionTime(timeOfDay, month, week, day, dayOfWeek, offset);
+                }
+                catch (ArgumentException e)
+                {
+                    throw new SerializationException(SR.Serialization_InvalidData, e);
+                }
+
+                long offsetTicks = offset?.Ticks ?? timeOfDay!.Value.Ticks;
+                _transitionData = Pack(offsetTicks, month, week, day, dayOfWeek, isFixedDateRule);
             }
         }
     }

@@ -795,6 +795,11 @@ namespace System
                 {
                     result = new TimeSpan(hours, 0, 0);
                 }
+                else if (TryParseHoursMinutesSeconds(offset, out TimeSpan hms))
+                {
+                    // "hh:mm" or "hh:mm:ss" where hh may exceed 23 (e.g. "26:30" or "167:59:59"), which "g" below rejects.
+                    result = hms;
+                }
                 else
                 {
                     TimeSpan parsedTimeSpan;
@@ -813,35 +818,59 @@ namespace System
             return result;
         }
 
-        private static DateTime ParseTimeOfDay(ReadOnlySpan<char> time)
+        /// <summary>
+        /// Parses an unsigned POSIX TZ time of the form hh:mm or hh:mm:ss, where mm and ss are 00 through 59
+        /// and hh may be any non-negative number of hours.
+        /// </summary>
+        private static bool TryParseHoursMinutesSeconds(ReadOnlySpan<char> value, out TimeSpan result)
         {
-            DateTime timeOfDay;
-            TimeSpan? timeOffset = TZif_ParseOffsetString(time);
-            if (timeOffset.HasValue)
-            {
-                // This logic isn't correct and can't be corrected until https://github.com/dotnet/runtime/issues/14966 is fixed.
-                // Some time zones use time values like, "26", "144", or "-2".
-                // This allows the week to sometimes be week 4 and sometimes week 5 in the month.
-                // For now, strip off any 'days' in the offset, and just get the time of day correct
-                timeOffset = new TimeSpan(timeOffset.GetValueOrDefault().Hours, timeOffset.GetValueOrDefault().Minutes, timeOffset.GetValueOrDefault().Seconds);
-                if (timeOffset.GetValueOrDefault() < TimeSpan.Zero)
-                {
-                    timeOfDay = new DateTime(1, 1, 2, 0, 0, 0);
-                }
-                else
-                {
-                    timeOfDay = new DateTime(1, 1, 1, 0, 0, 0);
-                }
+            result = default;
 
-                timeOfDay += timeOffset.GetValueOrDefault();
+            int firstColon = value.IndexOf(':');
+            if (firstColon <= 0)
+            {
+                return false;
             }
-            else
+
+            ReadOnlySpan<char> rest = value.Slice(firstColon + 1);
+            int secondColon = rest.IndexOf(':');
+            ReadOnlySpan<char> minutesPart = (secondColon < 0) ? rest : rest.Slice(0, secondColon);
+            ReadOnlySpan<char> secondsPart = (secondColon < 0) ? "0" : rest.Slice(secondColon + 1);
+
+            // Hours beyond 99999 are far outside any valid range and are rejected so TimeSpan construction can't overflow.
+            if (!int.TryParse(value.Slice(0, firstColon), NumberStyles.None, CultureInfo.InvariantCulture, out int hours) || hours > 99999 ||
+                !int.TryParse(minutesPart, NumberStyles.None, CultureInfo.InvariantCulture, out int minutes) || minutes > 59 ||
+                !int.TryParse(secondsPart, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds) || seconds > 59)
+            {
+                return false;
+            }
+
+            result = new TimeSpan(hours, minutes, seconds);
+            return true;
+        }
+
+        private static TimeSpan ParseTransitionOffset(ReadOnlySpan<char> time)
+        {
+            // TZif footer transition times may be negative or exceed 24 hours (e.g. "26", "50" or "-1"):
+            // RFC 9636 (TZif version 3+) extends the POSIX range of 0..24 hours to -167..167 hours,
+            // meaning the transition occurs on an earlier or later day than the one named by the date rule.
+            // TransitionTime preserves the full offset; TimeOfDay exposes it normalized into [0, 1 day).
+            TimeSpan? timeOffset = TZif_ParseOffsetString(time);
+            if (!timeOffset.HasValue)
             {
                 // default to 2AM.
-                timeOfDay = new DateTime(1, 1, 1, 2, 0, 0);
+                return new TimeSpan(2, 0, 0);
             }
 
-            return timeOfDay;
+            TimeSpan offset = timeOffset.GetValueOrDefault();
+            if (offset.Ticks is < -TransitionTime.MaxOffsetTicks or > TransitionTime.MaxOffsetTicks)
+            {
+                // Outside the RFC 9636 range of -167:59:59 to 167:59:59, keep only the time of day.
+                long ticks = offset.Ticks % TimeSpan.TicksPerDay;
+                offset = new TimeSpan((ticks < 0) ? (ticks + TimeSpan.TicksPerDay) : ticks);
+            }
+
+            return offset;
         }
 
         private static TransitionTime? TZif_CreateTransitionTimeFromPosixRule(ReadOnlySpan<char> date, ReadOnlySpan<char> time)
@@ -865,7 +894,7 @@ namespace System
                     throw new InvalidTimeZoneException(SR.Format(SR.InvalidTimeZone_UnparsablePosixMDateString, date.ToString()));
                 }
 
-                return TransitionTime.CreateFloatingDateRule(ParseTimeOfDay(time), month, week, day);
+                return TransitionTime.CreateFloatingDateRule(ParseTransitionOffset(time), month, week, day);
             }
             else
             {
@@ -909,7 +938,7 @@ namespace System
                             d = julianDay - 30;
                         }
 
-                        return TransitionTime.CreateFixedDateRule(ParseTimeOfDay(time), m, d);
+                        return TransitionTime.CreateFixedDateRule(ParseTransitionOffset(time), m, d);
                     }
 
                     // Since we can't support this rule, return null to indicate to skip the POSIX rule.
@@ -918,7 +947,7 @@ namespace System
 
                 // Julian day
                 TZif_ParseJulianDay(date, out int month, out int day);
-                return TransitionTime.CreateFixedDateRule(ParseTimeOfDay(time), month, day);
+                return TransitionTime.CreateFixedDateRule(ParseTransitionOffset(time), month, day);
             }
         }
 

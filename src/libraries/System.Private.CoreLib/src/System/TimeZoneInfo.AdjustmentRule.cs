@@ -44,8 +44,8 @@ namespace System
 
             internal bool HasDaylightSaving =>
                 DaylightDelta != TimeSpan.Zero ||
-                (DaylightTransitionStart != default && DaylightTransitionStart.TimeOfDay != DateTime.MinValue) ||
-                (DaylightTransitionEnd != default && DaylightTransitionEnd.TimeOfDay != DateTime.MinValue.AddMilliseconds(1));
+                (DaylightTransitionStart != default && DaylightTransitionStart.Offset != TimeSpan.Zero) ||
+                (DaylightTransitionEnd != default && DaylightTransitionEnd.Offset != TimeSpan.FromMilliseconds(1));
 
             public bool Equals([NotNullWhen(true)] AdjustmentRule? other) =>
                 other != null &&
@@ -157,7 +157,7 @@ namespace System
             internal bool IsStartDateMarkerForBeginningOfYear() =>
                 !NoDaylightTransitions &&
                 DaylightTransitionStart.Month == 1 && DaylightTransitionStart.Day == 1 &&
-                DaylightTransitionStart.TimeOfDay.TimeOfDay.Ticks < TimeSpan.TicksPerSecond; // < 12:00:01 AM
+                DaylightTransitionStart.Offset.Ticks is >= 0 and < TimeSpan.TicksPerSecond; // < 12:00:01 AM, and not shifted to another day
 
             //
             // When Windows sets the daylight transition end Jan 1st at 12:00 AM, it means the year ends with the daylight saving on.
@@ -166,7 +166,7 @@ namespace System
             internal bool IsEndDateMarkerForEndOfYear() =>
                 !NoDaylightTransitions &&
                 DaylightTransitionEnd.Month == 1 && DaylightTransitionEnd.Day == 1 &&
-                DaylightTransitionEnd.TimeOfDay.TimeOfDay.Ticks < TimeSpan.TicksPerSecond; // < 12:00:01 AM
+                DaylightTransitionEnd.Offset.Ticks is >= 0 and < TimeSpan.TicksPerSecond; // < 12:00:01 AM, and not shifted to another day
 
             /// <summary>
             /// Helper function that performs all of the validation checks for the factory methods and deserialization callback.

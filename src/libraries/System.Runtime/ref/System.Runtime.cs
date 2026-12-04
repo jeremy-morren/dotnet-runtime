@@ -6296,10 +6296,13 @@ namespace System
             public System.DayOfWeek DayOfWeek { get { throw null; } }
             public bool IsFixedDateRule { get { throw null; } }
             public int Month { get { throw null; } }
+            public System.TimeSpan Offset { get { throw null; } }
             public System.DateTime TimeOfDay { get { throw null; } }
             public int Week { get { throw null; } }
             public static System.TimeZoneInfo.TransitionTime CreateFixedDateRule(System.DateTime timeOfDay, int month, int day) { throw null; }
+            public static System.TimeZoneInfo.TransitionTime CreateFixedDateRule(System.TimeSpan offset, int month, int day) { throw null; }
             public static System.TimeZoneInfo.TransitionTime CreateFloatingDateRule(System.DateTime timeOfDay, int month, int week, System.DayOfWeek dayOfWeek) { throw null; }
+            public static System.TimeZoneInfo.TransitionTime CreateFloatingDateRule(System.TimeSpan offset, int month, int week, System.DayOfWeek dayOfWeek) { throw null; }
             public override bool Equals([System.Diagnostics.CodeAnalysis.NotNullWhenAttribute(true)] object? obj) { throw null; }
             public bool Equals(System.TimeZoneInfo.TransitionTime other) { throw null; }
             public override int GetHashCode() { throw null; }

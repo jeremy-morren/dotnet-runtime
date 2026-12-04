@@ -2221,7 +2221,7 @@ namespace System.Tests
             });
             AssertInstanceFieldNames(typeof(TimeZoneInfo.TransitionTime), new[]
             {
-                "_timeOfDay", "_month", "_week", "_day", "_dayOfWeek", "_isFixedDateRule",
+                "_transitionData", // packed data
             });
         }
 

@@ -1627,6 +1627,9 @@
   <data name="Argument_TooManyFinallyClause" xml:space="preserve">
     <value>Exception blocks may have at most one finally clause.</value>
   </data>
+  <data name="Argument_TransitionTimeOffsetHasTicks" xml:space="preserve">
+    <value>The TimeSpan parameter cannot be specified more precisely than whole milliseconds.</value>
+  </data>
   <data name="Argument_TransitionTimesAreIdentical" xml:space="preserve">
     <value>The DaylightTransitionStart property must not equal the DaylightTransitionEnd property.</value>
   </data>
@@ -1954,6 +1957,9 @@
   </data>
   <data name="ArgumentOutOfRange_StreamPosition" xml:space="preserve">
     <value>Stream position must be non-negative and less than or equal to {0}.</value>
+  </data>
+  <data name="ArgumentOutOfRange_TransitionTimeOffset" xml:space="preserve">
+    <value>The TimeSpan parameter must be in the range -167:59:59 through 167:59:59.</value>
   </data>
   <data name="ArgumentOutOfRange_UIntPtrMax" xml:space="preserve">
     <value>The length of the buffer must be less than the maximum UIntPtr value for your platform.</value>

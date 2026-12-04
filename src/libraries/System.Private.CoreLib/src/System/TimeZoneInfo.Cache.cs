@@ -617,10 +617,15 @@ namespace System
         /// <summary>
         /// Helper function that converts a year and TransitionTime into a DateTime.
         /// </summary>
+        /// <remarks>
+        /// The date rule identifies a day; the transition occurs <see cref="TransitionTime.Offset"/> after
+        /// midnight of that day. The offset may be negative or exceed one day (TZ rules such as "M3.4.4/26"
+        /// or "M3.5.0/-1"), in which case the transition falls on an earlier or later day, possibly in another
+        /// month or year.
+        /// </remarks>
         internal static DateTime TransitionTimeToDateTime(int year, TransitionTime transitionTime)
         {
-            DateTime value;
-            TimeSpan timeOfDay = transitionTime.TimeOfDay.TimeOfDay;
+            DateTime date;
 
             if (transitionTime.IsFixedDateRule)
             {
@@ -637,53 +642,58 @@ namespace System
                     }
                 }
 
-                value = new DateTime(year, transitionTime.Month, day) + timeOfDay;
+                date = new DateTime(year, transitionTime.Month, day);
+            }
+            else if (transitionTime.Week <= 4)
+            {
+                //
+                // Get the (transitionTime.Week)th Sunday.
+                //
+                date = new DateTime(year, transitionTime.Month, 1);
+
+                int dayOfWeek = (int)date.DayOfWeek;
+                int delta = (int)transitionTime.DayOfWeek - dayOfWeek;
+                if (delta < 0)
+                {
+                    delta += 7;
+                }
+                delta += 7 * (transitionTime.Week - 1);
+
+                date = date.AddDays(delta);
             }
             else
             {
-                if (transitionTime.Week <= 4)
+                //
+                // If TransitionWeek is greater than 4, we will get the last week.
+                //
+                int daysInMonth = DateTime.DaysInMonth(year, transitionTime.Month);
+                date = new DateTime(year, transitionTime.Month, daysInMonth);
+
+                // This is the day of week for the last day of the month.
+                int dayOfWeek = (int)date.DayOfWeek;
+                int delta = dayOfWeek - (int)transitionTime.DayOfWeek;
+                if (delta < 0)
                 {
-                    //
-                    // Get the (transitionTime.Week)th Sunday.
-                    //
-                    value = new DateTime(year, transitionTime.Month, 1) + timeOfDay;
-
-                    int dayOfWeek = (int)value.DayOfWeek;
-                    int delta = (int)transitionTime.DayOfWeek - dayOfWeek;
-                    if (delta < 0)
-                    {
-                        delta += 7;
-                    }
-                    delta += 7 * (transitionTime.Week - 1);
-
-                    if (delta > 0)
-                    {
-                        value = value.AddDays(delta);
-                    }
+                    delta += 7;
                 }
-                else
-                {
-                    //
-                    // If TransitionWeek is greater than 4, we will get the last week.
-                    //
-                    int daysInMonth = DateTime.DaysInMonth(year, transitionTime.Month);
-                    value = new DateTime(year, transitionTime.Month, daysInMonth) + timeOfDay;
 
-                    // This is the day of week for the last day of the month.
-                    int dayOfWeek = (int)value.DayOfWeek;
-                    int delta = dayOfWeek - (int)transitionTime.DayOfWeek;
-                    if (delta < 0)
-                    {
-                        delta += 7;
-                    }
-
-                    if (delta > 0)
-                    {
-                        value = value.AddDays(-delta);
-                    }
-                }
+                date = date.AddDays(-delta);
             }
-            return value;
+
+            long ticks = date.Ticks + transitionTime.Offset.Ticks;
+
+            // A shifted transition in year 1 or 9999 can fall outside the representable range.
+            if (ticks < DateTime.MinValue.Ticks)
+            {
+                return DateTime.MinValue;
+            }
+
+            if (ticks > DateTime.MaxValue.Ticks)
+            {
+                return DateTime.MaxValue;
+            }
+
+            return new DateTime(ticks);
         }
 
         /// <summary>
