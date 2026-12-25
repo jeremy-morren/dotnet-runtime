@@ -10328,6 +10328,21 @@ GenTree* Compiler::fgOptimizeHWIntrinsic(GenTreeHWIntrinsic* node)
         }
 
         // Transforms:
+        // 1. (v1 << cns1) | (v1 >>> cns2) to a rotation of v1; for integral when cns1 + cns2 is the element bit size
+        // 2. (v1 << cns1) ^ (v1 >>> cns2) to the same; the two shifted values have no set bit in common
+        case GT_OR:
+        case GT_XOR:
+        {
+            GenTree* rotation = fgOptimizeHWIntrinsicRotation(node);
+
+            if (rotation != nullptr)
+            {
+                return rotation;
+            }
+            break;
+        }
+
+        // Transforms:
         // 1. (-v1) - (-v2) to v2 - v1
         // 2. v1 - (-v2) to v1 + v2
         case GT_SUB:
@@ -10401,6 +10416,170 @@ GenTree* Compiler::fgOptimizeHWIntrinsic(GenTreeHWIntrinsic* node)
     }
 
     return node;
+}
+
+//------------------------------------------------------------------------
+// fgOptimizeHWIntrinsicRotation: Recognize a vector rotation by a constant that is written as two shifts.
+//
+// Arguments:
+//    node - A vector OR or XOR node
+//
+// Return Value:
+//    The rotation if the pattern is found and the target has an instruction for it; otherwise nullptr.
+//
+// Notes:
+//    The patterns recognized, for a vector x of integral elements and constants c1 and c2:
+//
+//      (x << c1) op (x >>> c2)
+//      (x >>> c2) op (x << c1)
+//
+//    where op is | or ^, 0 < c1, 0 < c2 and c1 + c2 == bitsize(element). This is the vector counterpart of
+//    fgRecognizeAndMorphBitwiseRotation.
+//
+//    On xarch with AVX-512 the result is RotateLeft(x, c1) (vprold, vprolq), for 32-bit and 64-bit elements.
+//    On arm64 the result is ShiftRightAndInsert(x << c1, x, c2) (shl, sri), which saves the orr.
+//
+GenTree* Compiler::fgOptimizeHWIntrinsicRotation(GenTreeHWIntrinsic* node)
+{
+    assert(opts.OptimizationEnabled());
+
+#if defined(TARGET_XARCH) || defined(TARGET_ARM64)
+    if ((node->gtFlags & (GTF_PERSISTENT_SIDE_EFFECTS | GTF_ORDER_SIDEEFF)) != 0)
+    {
+        // The rotated value must be the same for both shifts, which we can't say if the tree has stores,
+        // calls or volatile reads. An exception is fine, since both evaluations would throw the same one.
+        return nullptr;
+    }
+
+    if (node->GetOperandCount() != 2)
+    {
+        return nullptr;
+    }
+
+    GenTree* op1 = node->Op(1);
+    GenTree* op2 = node->Op(2);
+
+    if (!op1->OperIsHWIntrinsic() || !op2->OperIsHWIntrinsic())
+    {
+        return nullptr;
+    }
+
+    GenTreeHWIntrinsic* leftShift  = op1->AsHWIntrinsic();
+    GenTreeHWIntrinsic* rightShift = op2->AsHWIntrinsic();
+
+    bool       leftIsScalar  = false;
+    bool       rightIsScalar = false;
+    genTreeOps leftOper      = leftShift->GetOperForHWIntrinsicId(&leftIsScalar);
+    genTreeOps rightOper     = rightShift->GetOperForHWIntrinsicId(&rightIsScalar);
+
+    if ((leftOper == GT_RSZ) && (rightOper == GT_LSH))
+    {
+        std::swap(leftShift, rightShift);
+        std::swap(leftOper, rightOper);
+    }
+
+    if ((leftOper != GT_LSH) || (rightOper != GT_RSZ) || leftIsScalar || rightIsScalar)
+    {
+        return nullptr;
+    }
+
+    if ((leftShift->GetOperandCount() != 2) || (rightShift->GetOperandCount() != 2))
+    {
+        return nullptr;
+    }
+
+    var_types retType      = node->TypeGet();
+    unsigned  simdSize     = node->GetSimdSize();
+    var_types simdBaseType = leftShift->GetSimdBaseType();
+
+    if (!leftShift->TypeIs(retType) || !rightShift->TypeIs(retType))
+    {
+        return nullptr;
+    }
+
+    if (!varTypeIsIntegral(simdBaseType) || (genTypeSize(rightShift->GetSimdBaseType()) != genTypeSize(simdBaseType)))
+    {
+        // The two shifts must work on elements of the same size; the signedness doesn't matter
+        // since the right shift is known to be a logical one.
+        return nullptr;
+    }
+
+    GenTree* leftCount  = leftShift->Op(2);
+    GenTree* rightCount = rightShift->Op(2);
+
+    if (!leftCount->IsCnsIntOrI() || !rightCount->IsCnsIntOrI())
+    {
+        return nullptr;
+    }
+
+    ssize_t elementBitSize = static_cast<ssize_t>(genTypeSize(simdBaseType)) * BITS_PER_BYTE;
+    ssize_t leftAmount     = leftCount->AsIntCon()->IconValue();
+    ssize_t rightAmount    = rightCount->AsIntCon()->IconValue();
+
+    if ((leftAmount <= 0) || (rightAmount <= 0) || ((leftAmount + rightAmount) != elementBitSize))
+    {
+        return nullptr;
+    }
+
+    if (!GenTree::Compare(leftShift->Op(1), rightShift->Op(1)))
+    {
+        return nullptr;
+    }
+
+#if defined(TARGET_XARCH)
+    if (varTypeIsSmall(simdBaseType) || !compOpportunisticallyDependsOn(InstructionSet_AVX512))
+    {
+        // Only vprold and vprolq exist
+        return nullptr;
+    }
+
+    GenTree* rotatedValue = leftShift->Op(1);
+
+    NamedIntrinsic rotateIntrinsic =
+        GenTreeHWIntrinsic::GetHWIntrinsicIdForBinOp(this, GT_ROL, rotatedValue, leftCount, simdBaseType, simdSize,
+                                                     /* isScalar */ false);
+    assert(rotateIntrinsic == NI_AVX512_RotateLeft);
+
+    JITDUMP("Recognized a vector rotation by %d of [%06u]\n", (int)leftAmount, dspTreeID(node));
+
+    DEBUG_DESTROY_NODE(rightShift->Op(1));
+    DEBUG_DESTROY_NODE(rightCount);
+    DEBUG_DESTROY_NODE(rightShift);
+    DEBUG_DESTROY_NODE(leftShift);
+
+    node->ChangeHWIntrinsicId(rotateIntrinsic, rotatedValue, leftCount);
+    node->SetSimdBaseType(simdBaseType);
+
+    return fgMorphHWIntrinsicRequired(node);
+#else  // TARGET_ARM64
+    if ((leftShift->GetHWIntrinsicId() != NI_AdvSimd_ShiftLeftLogical) ||
+        (rightShift->GetHWIntrinsicId() != NI_AdvSimd_ShiftRightLogical))
+    {
+        return nullptr;
+    }
+
+    if ((simdSize == 8) && (genTypeSize(simdBaseType) == 8))
+    {
+        // A single 64-bit element takes the scalar forms of these instructions
+        return nullptr;
+    }
+
+    JITDUMP("Recognized a vector rotation by %d of [%06u]\n", (int)leftAmount, dspTreeID(node));
+
+    // The right shift inserts into the left shift's result, whose low c1 bits are zero and so are exactly
+    // the bits the insertion replaces.
+    GenTree* insertedValue = rightShift->Op(1);
+    GenTree* rotation      = gtNewSimdHWIntrinsicNode(retType, leftShift, insertedValue, rightCount,
+                                                      NI_AdvSimd_ShiftRightAndInsert, simdBaseType, simdSize);
+
+    DEBUG_DESTROY_NODE(rightShift);
+    DEBUG_DESTROY_NODE(node);
+
+    return fgMorphHWIntrinsicRequired(rotation->AsHWIntrinsic());
+#endif // TARGET_ARM64
+#else  // !TARGET_XARCH && !TARGET_ARM64
+    return nullptr;
+#endif // !TARGET_XARCH && !TARGET_ARM64
 }
 
 //------------------------------------------------------------------------
