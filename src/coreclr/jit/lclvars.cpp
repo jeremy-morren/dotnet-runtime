@@ -2000,6 +2000,19 @@ bool Compiler::StructPromotionHelper::ShouldPromoteStructVar(unsigned lclNum)
                 structPromotionInfo.fieldCnt, varDsc->lvFieldAccessed);
         shouldPromote = false;
     }
+    else if (!varDsc->lvFieldAccessed && varDsc->lvHasLdAddrOp && (structPromotionInfo.fieldCnt > 1) &&
+             m_compiler->opts.OptimizationEnabled() && (JitConfig.JitEnablePhysicalPromotion() != 0))
+    {
+        // The address of the local is taken and none of its fields is accessed as a field, so what reads there
+        // are go through the address, at offsets and widths that need not be those of the fields (a decimal
+        // read as two 64-bit words, say). One such read makes the promotion dependent: the struct then lives
+        // on the stack, is copied whole and is read back from memory. Leave the local to physical promotion,
+        // which decides from the accesses that are really there.
+        JITDUMP("Not promoting promotable struct local V%02u: address taken and no field accessed; left to "
+                "physical promotion.\n",
+                lclNum);
+        shouldPromote = false;
+    }
 #if defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
     else if ((structPromotionInfo.fieldCnt == 2) && (varTypeIsFloating(structPromotionInfo.fields[0].fldType) ||
                                                      varTypeIsFloating(structPromotionInfo.fields[1].fldType)))
