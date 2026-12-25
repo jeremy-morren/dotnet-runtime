@@ -351,15 +351,29 @@ namespace System
             }
 
             // With the queue clear, we add sixteen bytes at a time until the input has fewer than sixteen bytes remaining.
-            while (value.Length >= sizeof(int) * 4)
+            if (value.Length >= sizeof(int) * 4)
             {
-                _v1 = Round(_v1, BitConverter.ToUInt32(value));
-                _v2 = Round(_v2, BitConverter.ToUInt32(value.Slice(sizeof(int) * 1)));
-                _v3 = Round(_v3, BitConverter.ToUInt32(value.Slice(sizeof(int) * 2)));
-                _v4 = Round(_v4, BitConverter.ToUInt32(value.Slice(sizeof(int) * 3)));
+                // The accumulators are held in locals over the loop. Updated in place they are stored and
+                // reloaded on every iteration, since the input could alias this instance, and that puts a
+                // store-to-load forward on each accumulator's dependency chain.
+                uint v1 = _v1, v2 = _v2, v3 = _v3, v4 = _v4;
+                _length += (uint)value.Length / (sizeof(int) * 4) * 4;
 
-                _length += 4;
-                value = value.Slice(sizeof(int) * 4);
+                do
+                {
+                    v1 = Round(v1, BitConverter.ToUInt32(value));
+                    v2 = Round(v2, BitConverter.ToUInt32(value.Slice(sizeof(int) * 1)));
+                    v3 = Round(v3, BitConverter.ToUInt32(value.Slice(sizeof(int) * 2)));
+                    v4 = Round(v4, BitConverter.ToUInt32(value.Slice(sizeof(int) * 3)));
+
+                    value = value.Slice(sizeof(int) * 4);
+                }
+                while (value.Length >= sizeof(int) * 4);
+
+                _v1 = v1;
+                _v2 = v2;
+                _v3 = v3;
+                _v4 = v4;
             }
 
         Small:
