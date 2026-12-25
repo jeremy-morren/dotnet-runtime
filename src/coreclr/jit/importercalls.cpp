@@ -6027,6 +6027,11 @@ GenTree* Compiler::impSRCSUnsafeIntrinsic(NamedIntrinsic          intrinsic,
             {
                 GenTree* size = gtNewIconNode(classSize, TYP_I_IMPL);
                 op2           = gtNewOperNode(GT_MUL, TYP_I_IMPL, op2, size);
+
+                // Fold a constant element offset now. The local address analysis that runs before morph
+                // recognizes "local address + constant" only, so with the multiply left in place a local
+                // whose address is offset this way is address exposed for the rest of the compilation.
+                op2 = gtFoldExpr(op2);
             }
 
             var_types type = impGetByRefResultType(GT_ADD, /* uns */ false, &op1, &op2);
@@ -6553,6 +6558,11 @@ GenTree* Compiler::impSRCSUnsafeIntrinsic(NamedIntrinsic          intrinsic,
             {
                 GenTree* size = gtNewIconNode(classSize, TYP_I_IMPL);
                 op2           = gtNewOperNode(GT_MUL, TYP_I_IMPL, op2, size);
+
+                // Fold a constant element offset now. The local address analysis that runs before morph
+                // recognizes "local address + constant" only, so with the multiply left in place a local
+                // whose address is offset this way is address exposed for the rest of the compilation.
+                op2 = gtFoldExpr(op2);
             }
 
             var_types type = impGetByRefResultType(GT_SUB, /* uns */ false, &op1, &op2);
