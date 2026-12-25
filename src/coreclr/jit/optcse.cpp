@@ -2025,7 +2025,19 @@ bool CSE_HeuristicCommon::CanConsiderTree(GenTree* tree, bool isReturn)
             !tree->IsIconHandle(GTF_ICON_STATIC_HDL) && !tree->IsIconHandle(GTF_ICON_CLASS_HDL) &&
             !tree->IsIconHandle(GTF_ICON_STR_HDL) && !tree->IsIconHandle(GTF_ICON_OBJ_HDL))
         {
+#if defined(TARGET_AMD64)
+            // A numeric constant that does not fit in a sign-extended 32-bit immediate cannot be an operand of
+            // the instruction that uses it: every use is a 10-byte "mov reg, imm64" first. Let those be
+            // candidates, so that one used several times, or inside a loop, is materialized once. Handles
+            // stay as they are.
+            if (!tree->OperIs(GT_CNS_INT) || !tree->TypeIs(TYP_LONG) || tree->IsIconHandle() ||
+                FitsIn<int32_t>(tree->AsIntCon()->IconValue()))
+            {
+                return false;
+            }
+#else
             return false;
+#endif // TARGET_AMD64
         }
     }
 
