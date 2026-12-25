@@ -11394,9 +11394,22 @@ GenTree* Compiler::fgMorphSmpOpOptional(GenTreeOp* tree, bool* optAssertionPropD
 
             if (!varTypeIsFloating(tree->TypeGet()))
             {
-                fgMoveOpsLeft(tree);
-                op1 = tree->gtOp1;
-                op2 = tree->gtOp2;
+                // "(a op b) op (c op d)" is as shallow as four operands allow, and the left-recursive form
+                // "((a op b) op c) op d" makes each operand wait for the one before it. Keep the shape as
+                // written when both sides are the same operator on integers and there is no constant to
+                // gather: constants are what the left-recursive form is for.
+                const bool isBalanced = op1->OperIs(oper) && varTypeIsIntegral(tree->TypeGet()) &&
+                                        varTypeIsIntegral(op1->TypeGet()) && varTypeIsIntegral(op2->TypeGet()) &&
+                                        !tree->gtOverflowEx() && !op1->gtOverflowEx() && !op2->gtOverflowEx() &&
+                                        !op1->gtGetOp1()->OperIsConst() && !op1->gtGetOp2()->OperIsConst() &&
+                                        !op2->gtGetOp1()->OperIsConst() && !op2->gtGetOp2()->OperIsConst();
+
+                if (!isBalanced)
+                {
+                    fgMoveOpsLeft(tree);
+                    op1 = tree->gtOp1;
+                    op2 = tree->gtOp2;
+                }
             }
         }
     }
