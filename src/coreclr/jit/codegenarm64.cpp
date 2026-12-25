@@ -1662,6 +1662,30 @@ void CodeGen::instGen_Set_Reg_To_Imm(emitAttr       size,
 
             unsigned bits = (immSize == EA_8BYTE) ? 64 : 32;
 
+            // Count the halfwords that need an instruction of their own
+            unsigned insCount = 0;
+            for (unsigned i = 0; i < bits; i += 16)
+            {
+                if (uint16_t(imm >> i) != skipVal)
+                {
+                    insCount++;
+                }
+            }
+
+            if ((insCount == 4) && m_compiler->opts.OptimizationEnabled() && (flags != INS_FLAGS_SET) &&
+                !GetEmitter()->emitGeneratingPrologOrFuncletProlog() &&
+                !GetEmitter()->emitGeneratingEpilogOrFuncletEpilog())
+            {
+                // Every halfword is needed: movz and three movk, four instructions that depend on each other.
+                // Load the value from the method's read-only data instead: one instruction, and it does not
+                // occupy the pipeline for four steps.
+                assert(immSize == EA_8BYTE);
+                UNATIVE_OFFSET cnum = GetEmitter()->emitDataConst(&imm, sizeof(imm), sizeof(imm), TYP_LONG);
+                GetEmitter()->emitIns_R_C(INS_ldr, EA_8BYTE, reg, reg, m_compiler->eeFindJitDataOffs(cnum), 0);
+                regSet.verifyRegUsed(reg);
+                return;
+            }
+
             // Iterate over imm examining 16 bits at a time
             for (unsigned i = 0; i < bits; i += 16)
             {
