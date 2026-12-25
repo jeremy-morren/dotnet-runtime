@@ -2392,6 +2392,7 @@ int LinearScan::BuildHWIntrinsic(GenTreeHWIntrinsic* intrinsicTree, int* pDstCou
                 }
 
                 // result put in EAX and EDX
+                BuildKills(intrinsicTree, getKillSetForHWIntrinsic(intrinsicTree));
                 BuildDef(intrinsicTree, SRBM_EAX, 0);
                 BuildDef(intrinsicTree, SRBM_EDX, 1);
 
@@ -2416,6 +2417,7 @@ int LinearScan::BuildHWIntrinsic(GenTreeHWIntrinsic* intrinsicTree, int* pDstCou
                 srcCount += BuildOperandUses(op2, apxAwareRegCandidates);
 
                 // result put in EAX and EDX
+                BuildKills(intrinsicTree, getKillSetForHWIntrinsic(intrinsicTree));
                 BuildDef(intrinsicTree, SRBM_EAX, 0);
                 BuildDef(intrinsicTree, SRBM_EDX, 1);
 
@@ -2427,6 +2429,30 @@ int LinearScan::BuildHWIntrinsic(GenTreeHWIntrinsic* intrinsicTree, int* pDstCou
             case NI_AVX2_X64_MultiplyNoFlags:
             {
                 assert(numArgs == 2 || numArgs == 3);
+
+                if (enregisterLocalVars)
+                {
+                    // mulx takes op1 in EDX and leaves EDX as it was, so EDX is not killed. But a variable that
+                    // is live across this node and sits in EDX has to make room for op1, which costs a spill
+                    // and a reload every time this node runs. Have such variables prefer another register.
+                    Interval* op1Interval = nullptr;
+                    if (op1->OperIs(GT_LCL_VAR) && isCandidateLocalRef(op1))
+                    {
+                        op1Interval = getIntervalForLocalVarNode(op1->AsLclVar());
+                    }
+
+                    VarSetOps::Iter iter(m_compiler, currentLiveVars);
+                    unsigned        varIndex = 0;
+                    while (iter.NextElem(&varIndex))
+                    {
+                        Interval* interval = getIntervalForLocalVar(varIndex);
+                        if ((interval != op1Interval) && varTypeUsesIntReg(interval->registerType))
+                        {
+                            updateIntervalPreferencesForKill(interval, RBM_RDX);
+                        }
+                    }
+                }
+
                 srcCount += BuildOperandUses(op1, SRBM_EDX);
                 SingleTypeRegSet apxAwareRegCandidates =
                     ForceLowGprForApxIfNeeded(op2, availableIntRegs & ~SRBM_EDX, canHWIntrinsicUseApxRegs);
