@@ -61,6 +61,40 @@ namespace CodeGenTests
             return Unsafe.Add(ref Unsafe.As<Vector128<double>, double>(ref value), 1);
         }
 
+        private struct TwoLongs
+        {
+            public long First;
+            public long Second;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static long UnsafeAddRefLocal_StructCopy(ref TwoLongs source)
+        {
+            // The copy must not be address exposed by the constant offset from the ref local.
+            // X64-NOT: {{rsp|rbp}}
+            // ARM64-NOT: [fp
+            TwoLongs copy = source;
+            ref long first = ref Unsafe.As<TwoLongs, long>(ref copy);
+            return first ^ Unsafe.Add(ref first, 1);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static float UnsafeAddRefLocal_Double(double value)
+        {
+            // X64-NOT: dword ptr
+            // ARM64-NOT: ldr
+            ref float first = ref Unsafe.As<double, float>(ref value);
+            return first + Unsafe.Add(ref first, 1);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static long UnsafeAddRefLocal_Negative(ref TwoLongs source)
+        {
+            TwoLongs copy = source;
+            ref long second = ref Unsafe.Add(ref Unsafe.As<TwoLongs, long>(ref copy), 1);
+            return second ^ Unsafe.Add(ref second, -1);
+        }
+
         [Fact]
         public static int TestEntryPoint()
         {
@@ -88,6 +122,16 @@ namespace CodeGenTests
 
             Vector128<double> doubleVector = Vector128.Create(5.0, 6.0);
             if (UnsafeAsSecondDouble_Vector128(doubleVector) != 6.0)
+                return 0;
+
+            TwoLongs twoLongs = new TwoLongs { First = 0x1111, Second = 0x2222 };
+            if (UnsafeAddRefLocal_StructCopy(ref twoLongs) != 0x3333)
+                return 0;
+
+            if (UnsafeAddRefLocal_Negative(ref twoLongs) != 0x3333)
+                return 0;
+
+            if (UnsafeAddRefLocal_Double(doubleValue) != 3.75f)
                 return 0;
 
             return 100;

@@ -6025,8 +6025,10 @@ GenTree* Compiler::impSRCSUnsafeIntrinsic(NamedIntrinsic          intrinsic,
 
             if (classSize != 1)
             {
+                // Fold a constant offset now: LocalAddressVisitor runs before morph and only recognizes
+                // constant offsets from local addresses.
                 GenTree* size = gtNewIconNode(classSize, TYP_I_IMPL);
-                op2           = gtNewOperNode(GT_MUL, TYP_I_IMPL, op2, size);
+                op2           = gtFoldExpr(gtNewOperNode(GT_MUL, TYP_I_IMPL, op2, size));
             }
 
             var_types type = impGetByRefResultType(GT_ADD, /* uns */ false, &op1, &op2);
