@@ -2427,6 +2427,28 @@ int LinearScan::BuildHWIntrinsic(GenTreeHWIntrinsic* intrinsicTree, int* pDstCou
             case NI_AVX2_X64_MultiplyNoFlags:
             {
                 assert(numArgs == 2 || numArgs == 3);
+
+                if (enregisterLocalVars)
+                {
+                    // mulx reads op1 from EDX without killing it, but a variable that is live across this node and
+                    // sits in EDX has to be moved out for op1. Have such variables prefer another register.
+                    Interval* op1Interval = nullptr;
+                    if (op1->OperIs(GT_LCL_VAR) && isCandidateLocalRef(op1))
+                    {
+                        op1Interval = getIntervalForLocalVarNode(op1->AsLclVar());
+                    }
+
+                    VarSetOps::Iter iter(m_compiler, currentLiveVars);
+                    unsigned        varIndex = 0;
+                    while (iter.NextElem(&varIndex))
+                    {
+                        Interval* interval = getIntervalForLocalVar(varIndex);
+                        if ((interval != op1Interval) && varTypeUsesIntReg(interval->registerType))
+                        {
+                            updateIntervalPreferencesForKill(interval, RBM_RDX);
+                        }
+                    }
+                }
                 srcCount += BuildOperandUses(op1, SRBM_EDX);
                 SingleTypeRegSet apxAwareRegCandidates =
                     ForceLowGprForApxIfNeeded(op2, availableIntRegs & ~SRBM_EDX, canHWIntrinsicUseApxRegs);
