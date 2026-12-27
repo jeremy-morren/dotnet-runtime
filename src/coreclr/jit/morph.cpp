@@ -10327,6 +10327,21 @@ GenTree* Compiler::fgOptimizeHWIntrinsic(GenTreeHWIntrinsic* node)
         }
 
         // Transforms:
+        // 1. (v1 << cns1) | (v1 >>> cns2) to a rotate of v1; when cns1 + cns2 is the bit size of the element
+        // 2. (v1 << cns1) ^ (v1 >>> cns2) to a rotate of v1; when cns1 + cns2 is the bit size of the element
+        case GT_OR:
+        case GT_XOR:
+        {
+            GenTree* rotation = fgOptimizeHWIntrinsicRotation(node);
+
+            if (rotation != nullptr)
+            {
+                return rotation;
+            }
+            break;
+        }
+
+        // Transforms:
         // 1. (-v1) - (-v2) to v2 - v1
         // 2. v1 - (-v2) to v1 + v2
         case GT_SUB:
@@ -10400,6 +10415,116 @@ GenTree* Compiler::fgOptimizeHWIntrinsic(GenTreeHWIntrinsic* node)
     }
 
     return node;
+}
+
+//------------------------------------------------------------------------
+// fgOptimizeHWIntrinsicRotation: Recognize a vector rotate by a constant that is written as two shifts.
+//
+// Arguments:
+//    node - a vector GT_OR or GT_XOR node
+//
+// Return Value:
+//    The rotate if the pattern is found and the target has an instruction for it; otherwise nullptr.
+//
+// Notes:
+//    This is the vector counterpart of fgRecognizeAndMorphBitwiseRotation. The pattern is
+//
+//      (x << c1) op (x >>> c2), in either order
+//
+//    where op is | or ^, 0 < c1, 0 < c2 and c1 + c2 == bitsize(element), so no bit is set on both sides.
+//
+GenTree* Compiler::fgOptimizeHWIntrinsicRotation(GenTreeHWIntrinsic* node)
+{
+    assert(opts.OptimizationEnabled());
+
+#if defined(TARGET_XARCH) || defined(TARGET_ARM64)
+    if (!node->Op(1)->OperIsHWIntrinsic() || !node->Op(2)->OperIsHWIntrinsic() ||
+        ((node->gtFlags & (GTF_PERSISTENT_SIDE_EFFECTS | GTF_ORDER_SIDEEFF)) != 0))
+    {
+        return nullptr;
+    }
+
+    GenTreeHWIntrinsic* leftShift  = node->Op(1)->AsHWIntrinsic();
+    GenTreeHWIntrinsic* rightShift = node->Op(2)->AsHWIntrinsic();
+
+    bool       leftIsScalar  = false;
+    bool       rightIsScalar = false;
+    genTreeOps leftOper      = leftShift->GetOperForHWIntrinsicId(&leftIsScalar);
+    genTreeOps rightOper     = rightShift->GetOperForHWIntrinsicId(&rightIsScalar);
+
+    if (leftOper == GT_RSZ)
+    {
+        std::swap(leftShift, rightShift);
+        std::swap(leftOper, rightOper);
+    }
+
+    if ((leftOper != GT_LSH) || (rightOper != GT_RSZ) || leftIsScalar || rightIsScalar)
+    {
+        return nullptr;
+    }
+
+    GenTree*  value        = rightShift->Op(1);
+    GenTree*  leftCount    = leftShift->Op(2);
+    GenTree*  rightCount   = rightShift->Op(2);
+    var_types simdBaseType = leftShift->GetSimdBaseType();
+    unsigned  simdSize     = node->GetSimdSize();
+    unsigned  elementSize  = genTypeSize(simdBaseType);
+
+    if (!leftCount->IsCnsIntOrI() || !rightCount->IsCnsIntOrI() ||
+        (genTypeSize(rightShift->GetSimdBaseType()) != elementSize))
+    {
+        return nullptr;
+    }
+
+    ssize_t leftAmount  = leftCount->AsIntCon()->IconValue();
+    ssize_t rightAmount = rightCount->AsIntCon()->IconValue();
+
+    if ((leftAmount <= 0) || (rightAmount <= 0) || ((leftAmount + rightAmount) != (elementSize * BITS_PER_BYTE)) ||
+        !GenTree::Compare(value, leftShift->Op(1)))
+    {
+        return nullptr;
+    }
+
+#if defined(TARGET_XARCH)
+    if (varTypeIsSmall(simdBaseType) || !compOpportunisticallyDependsOn(InstructionSet_AVX512))
+    {
+        return nullptr;
+    }
+
+    NamedIntrinsic rotateId = GenTreeHWIntrinsic::GetHWIntrinsicIdForBinOp(this, GT_ROL, value, leftCount, simdBaseType,
+                                                                           simdSize, /* isScalar */ false);
+    GenTree* rotate = gtNewSimdHWIntrinsicNode(node->TypeGet(), value, leftCount, rotateId, simdBaseType, simdSize);
+#else  // TARGET_ARM64
+    if ((leftShift->GetHWIntrinsicId() != NI_AdvSimd_ShiftLeftLogical) ||
+        (rightShift->GetHWIntrinsicId() != NI_AdvSimd_ShiftRightLogical))
+    {
+        return nullptr;
+    }
+
+    GenTree* rotate;
+
+    if ((leftAmount == rightAmount) && (elementSize > 1))
+    {
+        // Swapping the halves of each element is a single rev16, rev32 or rev64
+        NamedIntrinsic reverseId = (elementSize == 2)   ? NI_AdvSimd_ReverseElement8
+                                   : (elementSize == 4) ? NI_AdvSimd_ReverseElement16
+                                                        : NI_AdvSimd_ReverseElement32;
+        rotate                   = gtNewSimdHWIntrinsicNode(node->TypeGet(), value, reverseId, simdBaseType, simdSize);
+    }
+    else
+    {
+        // sri replaces the low bits of each element of the left shift, which are zero
+        rotate = gtNewSimdHWIntrinsicNode(node->TypeGet(), leftShift, value, rightCount, NI_AdvSimd_ShiftRightAndInsert,
+                                          simdBaseType, simdSize);
+    }
+#endif // TARGET_ARM64
+
+    JITDUMP("Recognized a vector rotate left by %d in [%06u]\n", (int)leftAmount, dspTreeID(node));
+
+    return fgMorphHWIntrinsicRequired(rotate->AsHWIntrinsic());
+#else  // !TARGET_XARCH && !TARGET_ARM64
+    return nullptr;
+#endif // !TARGET_XARCH && !TARGET_ARM64
 }
 
 //------------------------------------------------------------------------
