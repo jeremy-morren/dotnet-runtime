@@ -2025,7 +2025,13 @@ bool CSE_HeuristicCommon::CanConsiderTree(GenTree* tree, bool isReturn)
             !tree->IsIconHandle(GTF_ICON_STATIC_HDL) && !tree->IsIconHandle(GTF_ICON_CLASS_HDL) &&
             !tree->IsIconHandle(GTF_ICON_STR_HDL) && !tree->IsIconHandle(GTF_ICON_OBJ_HDL))
         {
-            return false;
+#if defined(TARGET_AMD64)
+            // A 64-bit number that is not a sign-extended imm32 needs its own mov before every use.
+            if (!tree->IsCnsIntOrI() || !tree->TypeIs(TYP_LONG) || tree->IsIconHandle() || tree->IsIntCnsFitsInI32())
+#endif // TARGET_AMD64
+            {
+                return false;
+            }
         }
     }
 
