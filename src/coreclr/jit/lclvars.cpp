@@ -2000,6 +2000,14 @@ bool Compiler::StructPromotionHelper::ShouldPromoteStructVar(unsigned lclNum)
                 structPromotionInfo.fieldCnt, varDsc->lvFieldAccessed);
         shouldPromote = false;
     }
+    else if (!varDsc->lvFieldAccessed && varDsc->lvHasLdAddrOp && (structPromotionInfo.fieldCnt > 1) &&
+             m_compiler->opts.OptimizationEnabled() && (JitConfig.JitEnablePhysicalPromotion() != 0))
+    {
+        // The accesses go through the address and need not match the fields, which would make the promotion
+        // dependent. Physical promotion decides from the accesses that are really there.
+        JITDUMP("Not promoting V%02u: address taken and no field accessed; left to physical promotion\n", lclNum);
+        shouldPromote = false;
+    }
 #if defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
     else if ((structPromotionInfo.fieldCnt == 2) && (varTypeIsFloating(structPromotionInfo.fields[0].fldType) ||
                                                      varTypeIsFloating(structPromotionInfo.fields[1].fldType)))

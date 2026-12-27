@@ -95,6 +95,17 @@ namespace CodeGenTests
             return second ^ Unsafe.Add(ref second, -1);
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static long UnsafeAddRefLocal_DecimalCopy(ref decimal source)
+        {
+            // The two reads don't match the fields of decimal, but the copy must still not go through the stack.
+            // X64-NOT: {{rsp|rbp}}
+            // ARM64-NOT: [fp
+            decimal copy = source;
+            ref long first = ref Unsafe.As<decimal, long>(ref copy);
+            return first ^ Unsafe.Add(ref first, 1);
+        }
+
         [Fact]
         public static int TestEntryPoint()
         {
@@ -129,6 +140,11 @@ namespace CodeGenTests
                 return 0;
 
             if (UnsafeAddRefLocal_Negative(ref twoLongs) != 0x3333)
+                return 0;
+
+            decimal decimalValue = 12345678901234567890.123m;
+            long expectedDecimal = Unsafe.As<decimal, TwoLongs>(ref decimalValue).First ^ Unsafe.As<decimal, TwoLongs>(ref decimalValue).Second;
+            if (UnsafeAddRefLocal_DecimalCopy(ref decimalValue) != expectedDecimal)
                 return 0;
 
             if (UnsafeAddRefLocal_Double(doubleValue) != 3.75f)
