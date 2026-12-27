@@ -904,6 +904,14 @@ regMaskTP LinearScan::getKillSetForHWIntrinsic(GenTreeHWIntrinsic* node)
             killMask = RBM_EDI;
             break;
 
+        case NI_X86Base_DivRem:
+        case NI_X86Base_X64_DivRem:
+        case NI_X86Base_X64_BigMul:
+            // The results are defined in EAX and EDX. The fixed defs alone don't tell the intervals that are live
+            // across this node to stay out of those registers, so kill them, as we do for GT_MULHI and GT_DIV.
+            killMask = RBM_RAX | RBM_RDX;
+            break;
+
         default:
             // Leave killMask as RBM_NONE
             break;
