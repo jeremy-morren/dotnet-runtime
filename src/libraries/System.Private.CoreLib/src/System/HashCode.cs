@@ -351,16 +351,8 @@ namespace System
             }
 
             // With the queue clear, we add sixteen bytes at a time until the input has fewer than sixteen bytes remaining.
-            while (value.Length >= sizeof(int) * 4)
-            {
-                _v1 = Round(_v1, BitConverter.ToUInt32(value));
-                _v2 = Round(_v2, BitConverter.ToUInt32(value.Slice(sizeof(int) * 1)));
-                _v3 = Round(_v3, BitConverter.ToUInt32(value.Slice(sizeof(int) * 2)));
-                _v4 = Round(_v4, BitConverter.ToUInt32(value.Slice(sizeof(int) * 3)));
-
-                _length += 4;
-                value = value.Slice(sizeof(int) * 4);
-            }
+            AddBlocks(value);
+            value = value.Slice(value.Length & ~(sizeof(int) * 4 - 1));
 
         Small:
             // Add four bytes at a time until the input has fewer than four bytes remaining.
@@ -375,6 +367,29 @@ namespace System
             {
                 Add((int)b);
             }
+        }
+
+        /// <summary>Adds the whole sixteen-byte blocks of the input. The queue must be empty.</summary>
+        private void AddBlocks(ReadOnlySpan<byte> value)
+        {
+            // The accumulators are held in locals because the input could alias this instance.
+            uint v1 = _v1, v2 = _v2, v3 = _v3, v4 = _v4;
+            _length += (uint)value.Length / (sizeof(int) * 4) * 4;
+
+            while (value.Length >= sizeof(int) * 4)
+            {
+                v1 = Round(v1, BitConverter.ToUInt32(value));
+                v2 = Round(v2, BitConverter.ToUInt32(value.Slice(sizeof(int) * 1)));
+                v3 = Round(v3, BitConverter.ToUInt32(value.Slice(sizeof(int) * 2)));
+                v4 = Round(v4, BitConverter.ToUInt32(value.Slice(sizeof(int) * 3)));
+
+                value = value.Slice(sizeof(int) * 4);
+            }
+
+            _v1 = v1;
+            _v2 = v2;
+            _v3 = v3;
+            _v4 = v4;
         }
 
         private void Add(int value)

@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Xunit;
 
 public static class HashCodeTests
@@ -162,6 +163,43 @@ public static class HashCodeTests
         Populate(ref hc2);
 
         Assert.Equal(hc1.ToHashCode(), hc2.ToHashCode());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    public static void HashCode_AddBytes_MatchesAddingInt32s(int queuedValues)
+    {
+        // This relies on how AddBytes partitions the incoming bytes: whole Int32 values are added as such,
+        // whether they are consumed in blocks of four or one at a time.
+        for (int count = 0; count <= 40; count++)
+        {
+            int[] values = Enumerable.Range(1, count).Select(i => unchecked(i * (int)0x9E3779B1)).ToArray();
+
+            HashCode expected = default;
+            HashCode actual = default;
+            for (int i = 0; i < queuedValues; i++)
+            {
+                expected.Add(i);
+                actual.Add(i);
+            }
+
+            foreach (int value in values)
+            {
+                expected.Add(value);
+            }
+            actual.AddBytes(MemoryMarshal.AsBytes(values.AsSpan()));
+
+            // Values added afterwards must see the same state.
+            expected.Add(42);
+            actual.Add(42);
+
+            Assert.Equal(expected.ToHashCode(), actual.ToHashCode());
+        }
     }
 
     [Fact]
