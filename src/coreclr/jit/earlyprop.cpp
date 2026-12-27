@@ -619,7 +619,10 @@ bool Compiler::optCanMoveNullCheckPastTree(GenTree* tree, bool isInsideTryOrFilt
 
     if (result && (tree->gtFlags & GTF_EXCEPT) != 0)
     {
-        result = !checkSideEffectSummary && !tree->OperMayThrow(this);
+        // The order of two NullReferenceExceptions is not observable.
+        const ExceptionSetFlags exceptions =
+            checkSideEffectSummary ? gtCollectExceptions(tree) : tree->OperExceptions(this);
+        result = (exceptions & ~ExceptionSetFlags::NullReferenceException) == ExceptionSetFlags::None;
     }
 
     if (result && ((tree->gtFlags & GTF_ASG) != 0))
