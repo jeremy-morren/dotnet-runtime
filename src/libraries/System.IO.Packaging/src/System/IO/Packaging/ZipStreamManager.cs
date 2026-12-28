@@ -22,6 +22,24 @@ namespace System.IO.Packaging
             _packageFileAccess = packageFileAccess;
         }
 
+        // The last write time for entries created by CreateEntry, or null to use the current time.
+        public DateTimeOffset? EntryLastWriteTime { get; set; }
+
+        // All new entries in the package must be created here, so that EntryLastWriteTime applies to them.
+        public ZipArchiveEntry CreateEntry(string entryName, CompressionLevel? compressionLevel = null)
+        {
+            ZipArchiveEntry entry = compressionLevel is { } level
+                ? _zipArchive.CreateEntry(entryName, level)
+                : _zipArchive.CreateEntry(entryName);
+
+            if (EntryLastWriteTime is { } lastWriteTime)
+            {
+                entry.LastWriteTime = lastWriteTime;
+            }
+
+            return entry;
+        }
+
         public Stream Open(ZipArchiveEntry zipArchiveEntry, FileAccess streamFileAccess, bool discardExistingContent = false, bool requireSeekableStream = false)
         {
             bool canRead = true;

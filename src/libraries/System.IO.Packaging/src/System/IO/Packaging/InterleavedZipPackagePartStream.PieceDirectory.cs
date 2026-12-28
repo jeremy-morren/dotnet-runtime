@@ -49,7 +49,6 @@ namespace System.IO.Packaging
 
             private readonly ZipStreamManager _zipStreamManager;
 
-            private readonly ZipArchive _zipArchive;
             private readonly FileAccess _fileAccess;
 
             private int _lastPieceIndex;
@@ -129,7 +128,6 @@ namespace System.IO.Packaging
                 _zipStreamManager = zipStreamManager;
                 _fileAccess = access;
                 _sortedPieceInfoList = sortedPieceInfoList;
-                _zipArchive = sortedPieceInfoList[0].ZipArchiveEntry.Archive;
             }
 
             //------------------------------------------------------
@@ -426,7 +424,7 @@ namespace System.IO.Packaging
                 }
 
                 // TODO: For correctness we should use nostore if first piece info specifies nostore. However that information is not available to us.
-                ZipPackagePartPiece newLastPieceDescriptor = ZipPackagePartPiece.Create(_zipArchive, _sortedPieceInfoList[0].PartUri,
+                ZipPackagePartPiece newLastPieceDescriptor = ZipPackagePartPiece.Create(_zipStreamManager, _sortedPieceInfoList[0].PartUri,
                                                                                         _sortedPieceInfoList[0].PrefixName, lastPiece,
                                                                                         isLastPiece: true);
 

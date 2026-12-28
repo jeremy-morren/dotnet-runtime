@@ -140,10 +140,10 @@ namespace System.IO.Packaging
             return success;
         }
 
-        internal static ZipPackagePartPiece Create(ZipArchive zipArchive, PackUriHelper.ValidatedPartUri? partUri, string prefixName, int pieceNumber, bool isLastPiece)
+        internal static ZipPackagePartPiece Create(ZipStreamManager zipStreamManager, PackUriHelper.ValidatedPartUri? partUri, string prefixName, int pieceNumber, bool isLastPiece)
         {
             string newPieceFileName = FormattableString.Invariant($"{prefixName}/[{pieceNumber:D}]{(isLastPiece ? ".last" : string.Empty)}.piece");
-            ZipArchiveEntry newPieceEntry = zipArchive.CreateEntry(newPieceFileName);
+            ZipArchiveEntry newPieceEntry = zipStreamManager.CreateEntry(newPieceFileName);
 
             return new ZipPackagePartPiece(newPieceEntry, partUri, prefixName, pieceNumber, isLastPiece);
         }

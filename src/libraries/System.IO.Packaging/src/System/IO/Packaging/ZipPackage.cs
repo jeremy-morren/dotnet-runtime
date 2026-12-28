@@ -17,6 +17,42 @@ namespace System.IO.Packaging
     /// </summary>
     public sealed class ZipPackage : Package
     {
+#if NET
+        /// <summary>
+        /// Gets or sets the last write time to store for zip entries that this package creates.
+        /// </summary>
+        /// <value>
+        /// The last write time for new zip entries, or <see langword="null"/> to use the time at which each entry is created. The default is <see langword="null"/>.
+        /// </value>
+        /// <remarks>
+        /// <para>
+        /// The value applies to every entry that is created after it is set: parts, and the entries that the package
+        /// writes itself, such as relationships, core properties and content types. Entries that already exist keep their last write time.
+        /// Set it before adding any parts to give all entries in a new package the same time.
+        /// </para>
+        /// <para>
+        /// Zip entries store a date and time without an offset, with a resolution of two seconds.
+        /// The <see cref="DateTimeOffset.DateTime"/> of the value is stored as is, and its <see cref="DateTimeOffset.Offset"/> is discarded.
+        /// The value is not converted to UTC or to the local time zone, so the result does not depend on the time zone of the machine.
+        /// </para>
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">The year of the value is less than 1980 or greater than 2107.</exception>
+        public DateTimeOffset? EntryLastWriteTime
+        {
+            get => _zipStreamManager.EntryLastWriteTime;
+            set
+            {
+                // The range that a zip entry can store.
+                if (value is { DateTime.Year: < 1980 or > 2107 })
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), SR.DateTimeOutOfRange);
+                }
+
+                _zipStreamManager.EntryLastWriteTime = value;
+            }
+        }
+#endif
+
         #region Public Methods
 
         #region PackagePart Methods
@@ -58,7 +94,7 @@ namespace System.IO.Packaging
             // The partUri object must be a ValidatedPartUri
             string zipItemName = ((PackUriHelper.ValidatedPartUri)partUri).PartUriString.Substring(1);
 
-            ZipArchiveEntry zipArchiveEntry = _zipArchive.CreateEntry(zipItemName, level);
+            ZipArchiveEntry zipArchiveEntry = _zipStreamManager.CreateEntry(zipItemName, level);
 
             //Store the content type of this part in the content types stream.
             _contentTypeHelper.AddContentType((PackUriHelper.ValidatedPartUri)partUri, new ContentType(contentType), level);
@@ -883,7 +919,7 @@ namespace System.IO.Packaging
                     //Lazy init: Initialize when the first part is added.
                     if (!_contentTypeStreamExists)
                     {
-                        _contentTypeZipArchiveEntry = _zipArchive.CreateEntry(ContentTypesFile, _cachedCompressionLevel);
+                        _contentTypeZipArchiveEntry = _zipStreamManager.CreateEntry(ContentTypesFile, _cachedCompressionLevel);
                         _contentTypeStreamExists = true;
                     }
                     else
@@ -901,7 +937,7 @@ namespace System.IO.Packaging
                             // Atomic name
                             _contentTypeZipArchiveEntry!.Delete();
                         }
-                        _contentTypeZipArchiveEntry = _zipArchive.CreateEntry(ContentTypesFile);
+                        _contentTypeZipArchiveEntry = _zipStreamManager.CreateEntry(ContentTypesFile);
                     }
 
                     using (Stream s = _zipStreamManager.Open(_contentTypeZipArchiveEntry, FileAccess.ReadWrite))

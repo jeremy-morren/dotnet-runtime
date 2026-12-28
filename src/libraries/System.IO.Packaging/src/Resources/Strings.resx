@@ -84,6 +84,9 @@
   <data name="DanglingMetadataRelationship" xml:space="preserve">
     <value>The target of the Core Properties relationship does not reference an existing part.</value>
   </data>
+  <data name="DateTimeOutOfRange" xml:space="preserve">
+    <value>The DateTimeOffset specified cannot be converted into a Zip file timestamp.</value>
+  </data>
   <data name="DefaultTagDoesNotMatchSchema" xml:space="preserve">
     <value>Default tag is not valid per the schema. Verify that attributes are correct.</value>
   </data>
